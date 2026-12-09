@@ -346,6 +346,58 @@ EOF
     grep -q "(UTC)" "$R/etc/lock.banner"
 }
 
+# ---------------------------------------------------------------- the command lock is never held during slow work
+
+@test "start does the CPU sample before it takes the command lock, and still refuses while the lock is held" {
+    exec 8> "$R/run/lock-cmd.lock"
+    flock -n 8
+    as alice start --until "$(until_in 30)"
+    [ "$status" -eq 1 ]; [[ "$output" == *"em andamento"* ]]
+    assert_call "^sleep 2$"                  # the slow check ran without the lock
+    exec 8>&-
+}
+
+@test "start checks again, with the lock held, that nobody reserved while it was measuring" {
+    cat > "$R/stub/on_sleep" <<EOF
+#!/bin/bash
+echo "bob|$(( $(date +%s) + 3600 ))|Bob Other" > "$R/etc/lock.state"
+EOF
+    chmod +x "$R/stub/on_sleep"
+    as alice start --until "$(until_in 30)"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Já há reserva ativa: Bob Other (bob)"* ]]
+    [[ "$output" == *"reserva NÃO feita"* ]]
+    [ ! -e "$R/etc/ssh/sshd_config.d/00-lock.conf" ]
+    [ "$(cut -d'|' -f1 "$R/etc/lock.state")" = bob ]
+}
+
+@test "stop --timer that cannot get the lock schedules a new attempt in 1 min instead of giving up" {
+    start_reservation alice
+    : > "$R/calls.log"
+    exec 8> "$R/run/lock-cmd.lock"
+    flock -n 8
+    LOCK_TEST_WAIT=1 run "$LOCK" stop --timer
+    [ "$status" -eq 0 ]
+    exec 8>&-
+    [[ "$output" == *"nova tentativa em 1 min (lock-stop-retry-"* ]]
+    assert_call "^systemd-run .*--unit=lock-stop-retry-[0-9]* .*--on-active=1min .*stop --timer$"
+    [ -e "$R/etc/lock.state" ]               # nothing was killed or undone behind the lock's back
+    grep -q "| aviso | stop --timer: sem a trava em 1 s; nova tentativa em 1 min" "$R/var/log/lock.log"
+    # the retry, with the lock free, ends the reservation and cancels any other retry
+    run "$LOCK" stop --timer
+    [ "$status" -eq 0 ]
+    [ ! -e "$R/etc/lock.state" ]
+    assert_call "^systemctl stop lock-stop-retry-\\*.timer$"
+}
+
+@test "stop --boot still gives up when the lock never comes" {
+    exec 8> "$R/run/lock-cmd.lock"
+    flock -n 8
+    LOCK_TEST_WAIT=1 run "$LOCK" stop --boot
+    exec 8>&-
+    [ "$status" -eq 1 ]; [[ "$output" == *"não consegui a trava"* ]]
+}
+
 # ---------------------------------------------------------------- extend
 
 @test "extend without a reservation is refused" {

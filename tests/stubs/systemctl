@@ -9,6 +9,7 @@
 echo "systemctl $*" >> "$LOCK_TEST_ROOT/calls.log"
 S=$LOCK_TEST_ROOT/stub
 if [ -s "$S/systemctl_fail" ] && grep -qF -f "$S/systemctl_fail" <<< "systemctl $*"; then exit 1; fi
+[ "${2:-}" != --no-block ] || set -- "$1" "${@:3}"       # the call stays in calls.log with the flag
 case "$1" in
     list-units)
         case "$*" in

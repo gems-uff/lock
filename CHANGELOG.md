@@ -31,6 +31,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - `tune status` no longer aborts when the temperature or a frequency cannot be read, and its exit code cannot wrap
   to 0 with 256 divergences; the pinned-process warning tolerates processes that vanish and forks once per process
   at most. The help and the example tell to start `tmux` pinned to the rest CPUs.
+- `start` now does its slow checks (the 2 s CPU sample, `docker info`) before it takes the command lock and checks
+  the essentials again once it has it, so a suspended `sudo` cannot hold the lock; if `stop --timer` still cannot
+  get the lock in 120 s it schedules a new attempt in 1 min (`lock-stop-retry-*`, logged) instead of giving up. The
+  `tune apply` traps also cover `SIGPIPE`, and `unattended-upgrades.service` is stopped with `--no-block`, so the
+  lock is never held while systemd waits for an upgrade to finish.
 - Not done, and why: confining the owner's own sessions to the rest by default is impossible without root (a process
   cannot leave its cgroup's cpuset, so `taskset` on the measurement CPUs would fail); the help tells the owner to
   pin the harness to the rest and each run to the measurement CPUs.

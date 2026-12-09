@@ -223,7 +223,8 @@ cpus_of() { as alice tune apply "$@"; [ "$status" -eq 0 ] || { echo "$output" >&
     grep -qx "AllowedCPUs=" "$R/run/systemd/system/user-1001.slice.d/40-lock-tune.conf"
     grep -qx "MemorySwapMax=0" "$R/run/systemd/system/user-1001.slice.d/41-lock-tune-mem.conf"
     for t in anacron.timer apt-daily.timer fstrim.timer logrotate.timer; do assert_call "^systemctl stop $t$"; done
-    assert_call "^systemctl stop unattended-upgrades.service$"
+    assert_call "^systemctl stop --no-block unattended-upgrades.service$"     # stopping it can wait 30 min: never block while holding the lock
+    refute_call "^systemctl stop unattended-upgrades.service$"
     refute_call "systemctl stop sysstat-collect.timer"                 # TUNE_KEEP_TIMERS default
     refute_call "systemctl stop lock-stop.timer"
     assert_call "^wall Alice Owner preparou testhost para medir tempo; processos de outros usuários ficam nas CPUs 0-4,6-10"
@@ -704,6 +705,30 @@ failing_step() {   # failing_step LABEL SETUP-COMMAND
     [ "$status" -eq 0 ]
     [ "$(cat "$R/run/lock-tune.state")" = "$before" ]
     [ "$(sys_snapshot)" = "$snap" ]
+}
+
+@test "a signal PIPE during apply undoes everything, like HUP, INT and TERM" {
+    tune_setup phoenix
+    before=$(sys_snapshot); active_before=$(sort "$R/stub/active")
+    cat > "$R/stub/on_sys_write" <<'EOS'
+#!/bin/bash
+case "$1" in */intel_pstate/no_turbo) kill -PIPE "$PPID" ;; esac
+EOS
+    as alice tune apply
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"interrompido; desfazendo"* ]]
+    [ "$(sys_snapshot)" = "$before" ]
+    [ ! -e "$R/run/lock-tune.state" ]
+    [ "$(sort "$R/stub/active")" = "$active_before" ]
+}
+
+@test "the retry timers of a stop that could not get the lock are never stopped by tune apply" {
+    tune_setup phoenix
+    fake_timers anacron.timer lock-stop.timer "lock-stop-retry-123.timer"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    refute_call "systemctl stop lock-stop-retry-123.timer"
+    assert_call "systemctl stop anacron.timer"
 }
 
 @test "a tune apply while another lock command runs is refused" {

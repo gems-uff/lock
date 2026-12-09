@@ -27,9 +27,9 @@ VERSION=1.1.0
 # Test hook: LOCK_TEST_ROOT moves every file this script touches into a sandbox and LOCK_TEST_UID fakes the
 # caller's uid. Both are ignored when the script really runs as root, so they cannot redirect a real reservation.
 if [ -n "${LOCK_TEST_ROOT:-}" ] && [ "$EUID" -ne 0 ]; then
-    ROOT=$LOCK_TEST_ROOT; MY_UID=${LOCK_TEST_UID:-$EUID}
+    ROOT=$LOCK_TEST_ROOT; MY_UID=${LOCK_TEST_UID:-$EUID}; LOCK_WAIT=${LOCK_TEST_WAIT:-120}
 else
-    ROOT=; MY_UID=$EUID
+    ROOT=; MY_UID=$EUID; LOCK_WAIT=120
 fi
 
 CONF=$ROOT/etc/lock.conf
@@ -45,6 +45,7 @@ CGROUP=$SYS/fs/cgroup
 CRONTABS=$ROOT/var/spool/cron/crontabs
 SELF=/usr/local/bin/lock                  # what the timers run
 TIMER=lock-stop                           # transient unit created by systemd-run: ends the reservation
+RETRY_TIMER=lock-stop-retry               # transient units: a new attempt of the end timer when the command lock was busy
 WARN_TIMER=lock-warn                      # transient unit: warns the owner 24 h before the end
 
 # Defaults; /etc/lock.conf overrides them.
@@ -74,7 +75,7 @@ need_root() { [ "$MY_UID" = 0 ] || die "rode com sudo: sudo lock $*"; }
 # user commands refuse when another one is running; the internal modes (timer, boot) wait, so a reservation always ends
 serialize() {
     exec 9>"$MUTEX"
-    if [ "${1:-}" = wait ]; then flock -w 120 9 || die "não consegui a trava de $MUTEX em 120 s"
+    if [ "${1:-}" = wait ]; then flock -w "$LOCK_WAIT" 9 || die "não consegui a trava de $MUTEX em $LOCK_WAIT s"
     else flock -n 9 || die "outro comando do lock está em andamento; tente de novo"; fi
 }
 # one line per event in /var/log/lock.log; a failure to write must never break a command
@@ -181,19 +182,10 @@ cmd_status() {
     fi
 }
 
-cmd_start() {
-    need_root start "$@"
-    local owner name now end
-    parse_until start "$@"
-    serialize
-    owner="${SUDO_USER:-root}"; name=$(full_name "$owner")
-    now=$($DATE +%s)
-    end=$(TZ=$TIMEZONE $DATE -d "$UNTIL" +%s 2>/dev/null) || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
-    [ "$end" -gt $((now + 60)) ] || die "o fim ($(when "$end")) já passou ou é daqui a menos de 1 min"
-    [ "$end" -le $((now + MAX_DAYS * 86400)) ] || die "reserva de mais de $MAX_DAYS dias; confira a data"
-
-    # 1. checks: report, never kill
-    local failed=0 notes="" others d f n
+# the cheap checks of start (reservation active, preparation left over); they run before the slow ones, for the
+# message, and again once the command lock is held, because the world may have changed meanwhile. Sets failed=1.
+start_fast_checks() {
+    local d f n
     if [ -r "$STATE" ]; then
         IFS='|' read -r d f n < "$STATE"
         echo "Já há reserva ativa: $n ($d) até $(when "$f") ($TIMEZONE_LABEL)." >&2; failed=1
@@ -202,6 +194,22 @@ cmd_start() {
         echo "Sobrou um preparo (tune) de uma reserva anterior que não foi desfeito; um administrador deve rodar: sudo lock tune restore" >&2
         failed=1
     fi
+}
+
+cmd_start() {
+    need_root start "$@"
+    local owner name now end
+    parse_until start "$@"
+    owner="${SUDO_USER:-root}"; name=$(full_name "$owner")
+    now=$($DATE +%s)
+    end=$(TZ=$TIMEZONE $DATE -d "$UNTIL" +%s 2>/dev/null) || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
+    [ "$end" -gt $((now + 60)) ] || die "o fim ($(when "$end")) já passou ou é daqui a menos de 1 min"
+    [ "$end" -le $((now + MAX_DAYS * 86400)) ] || die "reserva de mais de $MAX_DAYS dias; confira a data"
+
+    # 1. checks: report, never kill. The slow ones (a 2 s CPU sample, docker info) come BEFORE the command lock: a
+    # suspended sudo (Ctrl-Z) must not hold the lock while it sleeps, or the end timer could not get it.
+    local failed=0 notes="" others f
+    start_fast_checks
     local cpu
     cpu=$(cpu_others "$owner")
     if [ "${cpu%% *}" -ge "$CPU_LIMIT" ]; then
@@ -230,6 +238,11 @@ cmd_start() {
         echo "Carga: $(cut -d' ' -f1-3 "$PROC/loadavg" 2>/dev/null); sessões abertas de outros: ${others:-nenhuma}" >&2
         die "reserva NÃO feita."
     fi
+    # now the lock, and the essentials again: another start may have won while we were measuring
+    serialize
+    start_fast_checks
+    [ "$failed" = 0 ] || die "reserva NÃO feita."
+    [ "$($DATE +%s)" -lt $((end - 60)) ] || die "o fim ($(when "$end")) já passou ou é daqui a menos de 1 min"
     # warnings only: open sessions and other users' crontabs (blocking ssh does not cover them)
     [ -n "$others" ] && notes="$notes\n  - sessões abertas de: $others(continuam abertas; o bloqueio vale só para logins novos)"
     others=""
@@ -333,6 +346,21 @@ cmd_warn() {
     return 0
 }
 
+# the end timer could not get the command lock: a new attempt in 1 min (a unit of its own, since lock-stop.timer is
+# the one that just fired); stop cancels these when it finally ends the reservation
+retry_stop() {
+    local unit
+    unit=$RETRY_TIMER-$($DATE +%s)
+    log_event aviso "stop --timer: sem a trava em $LOCK_WAIT s; nova tentativa em 1 min ($unit)"
+    if systemd-run --quiet --unit="$unit" --description="lock: nova tentativa de encerrar a reserva" \
+        --on-active=1min "$SELF" stop --timer; then
+        echo "lock: AVISO: não consegui a trava de $MUTEX em $LOCK_WAIT s; nova tentativa em 1 min ($unit)" >&2
+    else
+        log_event aviso "stop --timer: não consegui agendar a nova tentativa"
+        echo "lock: AVISO: sem a trava e sem como agendar nova tentativa; rode 'sudo lock stop'" >&2
+    fi
+}
+
 cmd_stop() {
     need_root stop
     local mode="${1:-}" had=0 owner="" name="" end="" how
@@ -342,7 +370,11 @@ cmd_stop() {
         *) die "uso: sudo lock stop" ;;
     esac
     how=${mode#--}; how=${how:-pedido}
-    if [ -n "$mode" ]; then serialize wait; else serialize; fi
+    if [ "$mode" = --timer ]; then
+        # if someone holds the command lock (a suspended sudo, say), try again in a minute: the reservation must end
+        exec 9>"$MUTEX"
+        if ! flock -w "$LOCK_WAIT" 9; then retry_stop; return 0; fi
+    elif [ -n "$mode" ]; then serialize wait; else serialize; fi
     if [ -r "$STATE" ]; then had=1; IFS='|' read -r owner end name < "$STATE"; fi
     [ "$had" = 0 ] || owner_or_admin "$owner" "$name" "encerrá-la"
     # a preparation without a reservation (the state file was lost): stop undoes it too, for its owner or an admin
@@ -372,6 +404,9 @@ cmd_stop() {
     if [ "$mode" != --timer ]; then
         systemctl stop "$TIMER.timer" 2>/dev/null; systemctl reset-failed "$TIMER.service" "$TIMER.timer" 2>/dev/null
     fi
+    # retries scheduled by a stop --timer that could not get the lock (this run may itself be one of them: only the
+    # timers are stopped, never the service that is running us)
+    [ "$mode" = --boot ] || systemctl stop "$RETRY_TIMER-*.timer" 2>/dev/null
     if [ "$had" = 1 ]; then
         log_event stop "dono=$owner modo=$how"
         [ "$mode" != --boot ] && wall "A reserva de $name ($owner) em $(hostname) terminou; logins liberados." 2>/dev/null
@@ -587,13 +622,14 @@ step_timers() {
             if systemctl is-active -q "$t" 2>/dev/null; then systemctl stop "$t" || fail_step "não consegui parar $t" || return 1; fi
         done
         for svc in $(sget_all servico_parado); do
-            if systemctl is-active -q "$svc" 2>/dev/null; then systemctl stop "$svc" || fail_step "não consegui parar $svc" || return 1; fi
+            if systemctl is-active -q "$svc" 2>/dev/null; then systemctl stop --no-block "$svc" || fail_step "não consegui parar $svc" || return 1; fi
         done
         return 0
     fi
-    st timers_mantidos "lock-stop.timer lock-warn.timer $TUNE_KEEP_TIMERS${O_KEEP:+ $O_KEEP}"
+    st timers_mantidos "lock-stop.timer lock-warn.timer $RETRY_TIMER-*.timer $TUNE_KEEP_TIMERS${O_KEEP:+ $O_KEEP}"
     for t in $(active_timers); do
         case " lock-stop.timer lock-warn.timer $TUNE_KEEP_TIMERS $O_KEEP " in *" $t "*) continue ;; esac
+        case "$t" in "$RETRY_TIMER"-*) continue ;; esac
         [[ "$t" =~ ^[A-Za-z0-9@_.:-]{1,128}\.timer$ ]] || continue
         st timer_parado "$t"
         systemctl stop "$t" || fail_step "não consegui parar $t" || return 1
@@ -601,7 +637,10 @@ step_timers() {
     done
     if systemctl is-active -q unattended-upgrades.service 2>/dev/null; then
         st servico_parado unattended-upgrades.service
-        systemctl stop unattended-upgrades.service || fail_step "não consegui parar unattended-upgrades.service" || return 1
+        # --no-block: stopping it waits for a running upgrade (up to 30 min), and we hold the command lock; apt_busy
+        # already refused if an upgrade was running, so this only matters if one started in the meantime, and then
+        # systemd finishes it gracefully by itself
+        systemctl stop --no-block unattended-upgrades.service || fail_step "não consegui parar unattended-upgrades.service" || return 1
     fi
     [ -z "$busy" ] || echo "lock: AVISO: ainda rodando (terminam sozinhos):$busy" >&2
     return 0
@@ -740,7 +779,7 @@ step_memory() {
 # fails; the return code is the number of failures. Idempotent: writing an old value twice is harmless.
 tune_undo() {
     local fails=0 n u row p v f ctl want have d c
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     # memory
     u=user-$(sget dono_uid).slice
     if [ -n "$(sget memoria_antes)" ]; then
@@ -890,7 +929,7 @@ tune_apply() {
         [ -r "$CPUDIR/intel_pstate/max_perf_pct" ] && st max_perf_pct "$(cat "$CPUDIR/intel_pstate/max_perf_pct")"
         if [ "$O_TURBO" = off ] || [ "$O_GOV" = performance ]; then tune_snapshot; fi
     fi
-    trap 'tune_abort' HUP INT TERM
+    trap 'tune_abort' HUP INT TERM PIPE
     local step
     for step in timers turbo governor confine siblings workqueue memory; do
         case "$step" in
@@ -905,7 +944,7 @@ tune_apply() {
         "step_$step" || tune_apply_failed "$step"
     done
     [ "$REAPPLY" = 1 ] || st passo completo
-    trap - HUP INT TERM
+    trap - HUP INT TERM PIPE
 
     # 4. notice
     now=$($DATE '+%F %T')
@@ -924,7 +963,7 @@ tune_apply() {
 }
 
 tune_apply_failed() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     echo "lock: falhou o passo '$1': ${STEP_ERR:-erro desconhecido}" >&2
     if [ "$REAPPLY" = 1 ]; then
         die "não consegui reaplicar; o preparo anterior continua anotado. Confira com lock tune status e, se preciso, rode sudo lock tune restore."
@@ -938,7 +977,7 @@ tune_apply_failed() {
 }
 
 tune_abort() {
-    trap '' HUP INT TERM
+    trap '' HUP INT TERM PIPE
     echo "lock: interrompido; desfazendo o que já foi aplicado" >&2
     if [ "$REAPPLY" = 0 ] && tune_undo; then rm -f "$TUNE_STATE"; fi
     exit 1
