@@ -13,6 +13,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   previous value in `/run/lock-tune.state` before it is made and undone by `restore`, `stop`, the end timer, a failure
   in the middle of `apply`, or a reboot. `tune status` checks that it still holds and reads frequency, temperature
   and throttling counters; `tune cpus` prints the CPUs in the `taskset` format.
+- `lock tune apply` waits up to 10 min (checking every 5 s) for a running apt/dpkg instead of refusing at once, then
+  refuses. The wait happens before the command lock is taken, so `start`, `stop` and the end timer are never blocked;
+  once it holds the lock it checks again and refuses if apt came back. Ctrl-C during the wait leaves nothing changed.
 - Warning 24 h before the end: `wall` to the owner's sessions and a mail to the owner's local account (a second
   transient timer, rescheduled by `extend`; a failure to send is only logged). `lock status` shows the time left and a
   summary of the preparation.

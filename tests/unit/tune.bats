@@ -84,22 +84,60 @@ load helper
     [ "$status" -eq 0 ]
 }
 
-@test "tune apply refuses while apt or dpkg is running" {
+@test "tune apply refuses while apt or dpkg keeps running past the wait" {
     tune_setup
+    export LOCK_TEST_APT_WAIT=10
     echo "apt-get|apt-get install foo" > "$R/stub/procs"
     as alice tune apply
     [ "$status" -eq 1 ]
-    [[ "$output" == *"o apt ou o dpkg está rodando"* ]]
+    [[ "$output" == *"o apt está rodando (processo apt/dpkg); esperando até 0 min..."* ]]
+    [[ "$output" == *"o apt ou o dpkg continua rodando depois de 0 min"* ]]
+    [ "$(grep -c '^sleep 5$' "$R/calls.log")" -eq 2 ]             # 10 s limit, one check every 5 s
     echo "unattended-upgr|/usr/bin/python3 /usr/bin/unattended-upgrade" > "$R/stub/procs"
     as alice tune apply
     [ "$status" -eq 1 ]
-    [[ "$output" == *"o apt ou o dpkg está rodando"* ]]
+    [[ "$output" == *"o apt ou o dpkg continua rodando"* ]]
     : > "$R/stub/procs"
     echo apt-daily.service >> "$R/stub/active"
     as alice tune apply
     [ "$status" -eq 1 ]
+    [[ "$output" == *"(apt-daily.service)"* ]]
     [ ! -e "$R/run/lock-tune.state" ]
     refute_call "systemctl stop"
+}
+
+@test "tune apply waits for apt to go idle, then goes on" {
+    tune_setup
+    export LOCK_TEST_APT_WAIT=60
+    echo "dpkg|/usr/bin/dpkg --configure -a" > "$R/stub/procs"
+    cat > "$R/stub/on_sleep" <<EOF
+#!/bin/bash
+n=\$(cat "$R/nsleep" 2>/dev/null || echo 0); echo \$((n + 1)) > "$R/nsleep"
+[ \$((n + 1)) -ge 3 ] && : > "$R/stub/procs"
+exit 0
+EOF
+    chmod +x "$R/stub/on_sleep"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"o apt está rodando (processo apt/dpkg); esperando até 1 min..."* ]]
+    [ "$(cat "$R/nsleep")" -ge 3 ]       # later sleeps (CPU sampling) count too
+    [ -e "$R/run/lock-tune.state" ]
+}
+
+@test "tune apply does not hold the command lock while it waits for apt" {
+    tune_setup
+    export LOCK_TEST_APT_WAIT=15
+    echo "apt|apt upgrade" > "$R/stub/procs"
+    cat > "$R/stub/on_sleep" <<EOF
+#!/bin/bash
+if flock -n "$R/run/lock-cmd.lock" true; then echo free >> "$R/lockprobe"; else echo held >> "$R/lockprobe"; fi
+exit 0
+EOF
+    chmod +x "$R/stub/on_sleep"
+    as alice tune apply
+    [ "$status" -eq 1 ]
+    [ "$(grep -c free "$R/lockprobe")" -eq 3 ]
+    [ "$(grep -c held "$R/lockprobe")" -eq 0 ]
 }
 
 @test "the idle unattended-upgrade-shutdown daemon does not count as a running upgrade" {

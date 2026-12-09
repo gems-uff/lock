@@ -28,9 +28,12 @@ VERSION=1.1.0
 # caller's uid. Both are ignored when the script really runs as root, so they cannot redirect a real reservation.
 if [ -n "${LOCK_TEST_ROOT:-}" ] && [ "$EUID" -ne 0 ]; then
     ROOT=$LOCK_TEST_ROOT; MY_UID=${LOCK_TEST_UID:-$EUID}; LOCK_WAIT=${LOCK_TEST_WAIT:-120}
+    APT_WAIT=${LOCK_TEST_APT_WAIT:-600}
 else
     ROOT=; MY_UID=$EUID; LOCK_WAIT=120
+    APT_WAIT=600                          # tune apply waits this long (s) for a running apt/dpkg, without holding MUTEX
 fi
+APT_POLL=5
 
 CONF=$ROOT/etc/lock.conf
 STATE=$ROOT/etc/lock.state                # "login|end_epoch|Full name"
@@ -606,11 +609,29 @@ unit_names() { awk '{ if ($1 == "●" || $1 == "*") print $2; else print $1 }'; 
 active_timers() { systemctl list-units --type=timer --state=active --plain --no-legend 2>/dev/null | unit_names; }
 
 # the dpkg lock is an fcntl lock that flock cannot see, hence the process list
-apt_busy() {
-    systemctl is-active -q apt-daily.service apt-daily-upgrade.service 2>/dev/null && return 0
-    pgrep -x 'apt|apt-get|aptitude|dpkg' >/dev/null 2>&1 && return 0
+# prints what is running (and returns 0) when apt or dpkg is busy
+apt_reason() {
+    local u
+    for u in apt-daily.service apt-daily-upgrade.service; do
+        systemctl is-active -q "$u" 2>/dev/null && { echo "$u"; return 0; }
+    done
+    pgrep -x 'apt|apt-get|aptitude|dpkg' >/dev/null 2>&1 && { echo "processo apt/dpkg"; return 0; }
     # the idle daemon unattended-upgrade-shutdown (comm "unattended-upgr") runs all the time: match the real upgrade
-    pgrep -f '/usr/bin/unattended-upgrade( |$)' >/dev/null 2>&1
+    pgrep -f '/usr/bin/unattended-upgrade( |$)' >/dev/null 2>&1 && { echo "unattended-upgrade"; return 0; }
+    return 1
+}
+apt_busy() { apt_reason >/dev/null; }
+# waits up to APT_WAIT s for apt to go idle; the caller must NOT hold MUTEX (a long wait would block start/stop/the
+# end timer). Returns 1 if it is still busy at the limit. Ctrl-C ends the script: nothing has been changed yet.
+apt_wait() {
+    local why n=0 max=$((APT_WAIT / APT_POLL))
+    why=$(apt_reason) || return 0
+    echo "lock: o apt está rodando ($why); esperando até $((APT_WAIT / 60)) min..." >&2
+    while [ "$n" -lt "$max" ]; do
+        sleep "$APT_POLL"; n=$((n + 1))
+        apt_busy || return 0
+    done
+    return 1
 }
 
 # ---------------------------------------------------------------- tune: the steps of apply (each also reapplies)
@@ -862,8 +883,12 @@ tune_undo() {
 tune_apply() {
     need_root tune apply "$@"
     tune_parse "$@"
+    local nores='não há reserva ativa; o tune só vale durante uma reserva (sudo lock start --until "AAAA-MM-DD HH:MM")'
+    [ -r "$STATE" ] || die "$nores"
+    # wait for apt before taking the command lock: everything is rechecked once we hold it
+    apt_wait || die "o apt ou o dpkg continua rodando depois de $((APT_WAIT / 60)) min; parar os timers agora poderia deixar o dpkg quebrado. Tente de novo depois."
     serialize
-    [ -r "$STATE" ] || die "não há reserva ativa; o tune só vale durante uma reserva (sudo lock start --until \"AAAA-MM-DD HH:MM\")"
+    [ -r "$STATE" ] || die "$nores"
     local owner end name now
     IFS='|' read -r owner end name < "$STATE"
     owner_or_admin "$owner" "$name" "preparar a máquina"
@@ -875,7 +900,7 @@ tune_apply() {
             || die "já há um preparo aplicado com outras opções ($(sget opcoes)); rode sudo lock tune restore antes"
         REAPPLY=1
     fi
-    if apt_busy; then die "o apt ou o dpkg está rodando; parar os timers agora poderia deixar o dpkg quebrado. Tente de novo depois."; fi
+    if apt_busy; then die "o apt ou o dpkg voltou a rodar; parar os timers agora poderia deixar o dpkg quebrado. Tente de novo depois."; fi
     OWNER_UID=$(getent passwd "$owner" | cut -d: -f3)
     [[ "$OWNER_UID" =~ ^[0-9]+$ ]] || die "não achei o uid de $owner"
 
@@ -1222,10 +1247,10 @@ COMANDOS
 
     tune apply [opções]
         Prepara a máquina (ver OPÇÕES DO TUNE). Exige reserva ativa; só quem reservou ou um
-        administrador, e o preparo vale sempre para quem reservou. Recusa se o apt ou o dpkg
-        estiver rodando. Se um passo falhar, desfaz os anteriores e nada fica aplicado. Rodar de
-        novo com as mesmas opções só reaplica o que tiver mudado desde então; com opções
-        diferentes, recusa (rode tune restore antes).
+        administrador, e o preparo vale sempre para quem reservou. Se o apt ou o dpkg estiver
+        rodando, espera até 10 min; depois recusa. Se um passo falhar, desfaz os anteriores e
+        nada fica aplicado. Rodar de novo com as mesmas opções só reaplica o que tiver mudado
+        desde então; com opções diferentes, recusa (rode tune restore antes).
 
     tune restore [--force]
         Volta ao valor anterior tudo o que o tune apply mudou. Quem reservou ou um administrador.

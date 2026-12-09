@@ -76,7 +76,7 @@ $ taskset -c "$(lock tune cpus --rest)" tmux new -s campanha   # same for tmux: 
 $ sudo lock tune restore                     # or lock stop, or the end of the reservation, or a reboot
 ```
 
-`lock help` is the full manual (in Portuguese). With a reservation active, `tune apply` (owner or administrator;
+`lock help` is the full manual (in Portuguese). If apt or dpkg is running, `tune apply` waits up to 10 min (without holding the command lock) and then refuses. With a reservation active, `tune apply` (owner or administrator;
 always for the owner of the reservation):
 
 | Step | What it does | Options (default first) |
