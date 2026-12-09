@@ -1,4 +1,14 @@
 #!/bin/bash
-# test double for pgrep: records the call in $LOCK_TEST_ROOT/calls.log; "finds" a process only if stub/apt_running exists
+# test double for pgrep: records the call in $LOCK_TEST_ROOT/calls.log and answers from stub/procs, one fake process
+# per line as "comm|full command line". Supports -x (exact comm, ERE alternation) and -f (ERE on the command line).
 echo "pgrep $*" >> "$LOCK_TEST_ROOT/calls.log"
-[ -e "$LOCK_TEST_ROOT/stub/apt_running" ]
+mode="comm"
+while [ $# -gt 0 ]; do
+    case "$1" in -x) ;; -f) mode=full ;; -*) ;; *) pat=$1 ;; esac
+    shift
+done
+[ -s "$LOCK_TEST_ROOT/stub/procs" ] || exit 1
+awk -F'|' -v mode="$mode" -v pat="${pat:-^$}" '
+    mode == "comm" { if ($1 ~ "^(" pat ")$") f = 1; next }
+    { if ($2 ~ pat) f = 1 }
+    END { exit !f }' "$LOCK_TEST_ROOT/stub/procs"

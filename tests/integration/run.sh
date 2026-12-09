@@ -112,7 +112,7 @@ ok "extend moves the end, the banner and the timer; only the owner or an adminis
 
 timers_before=$(list_timers)
 cpuset_before=$(systemctl show system.slice -p AllowedCPUs --value)
-for _ in $(seq 30); do pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null || break; sleep 2; done
+for _ in $(seq 30); do pgrep -x 'apt|apt-get|aptitude|dpkg' >/dev/null || pgrep -f '/usr/bin/unattended-upgrade( |$)' >/dev/null || break; sleep 2; done
 as alice sudo -n lock tune apply --sibling on --turbo keep --governor keep --swap on --mem none || fail "tune apply"
 rest=$(lock tune cpus --rest)
 [ "$(cat /sys/fs/cgroup/system.slice/cpuset.cpus.effective)" = "$rest" ] || fail "system.slice not confined to $rest"

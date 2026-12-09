@@ -75,16 +75,28 @@ load helper
 
 @test "tune apply refuses while apt or dpkg is running" {
     tune_setup
-    touch "$R/stub/apt_running"
+    echo "apt-get|apt-get install foo" > "$R/stub/procs"
     as alice tune apply
     [ "$status" -eq 1 ]
     [[ "$output" == *"o apt ou o dpkg está rodando"* ]]
-    rm "$R/stub/apt_running"
+    echo "unattended-upgr|/usr/bin/python3 /usr/bin/unattended-upgrade" > "$R/stub/procs"
+    as alice tune apply
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"o apt ou o dpkg está rodando"* ]]
+    : > "$R/stub/procs"
     echo apt-daily.service >> "$R/stub/active"
     as alice tune apply
     [ "$status" -eq 1 ]
     [ ! -e "$R/run/lock-tune.state" ]
     refute_call "systemctl stop"
+}
+
+@test "the idle unattended-upgrade-shutdown daemon does not count as a running upgrade" {
+    tune_setup
+    echo "unattended-upgr|/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal" > "$R/stub/procs"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    [ -e "$R/run/lock-tune.state" ]
 }
 
 @test "start refuses while an old preparation was not undone" {
