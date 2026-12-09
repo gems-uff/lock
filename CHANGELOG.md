@@ -2,6 +2,31 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 (unreleased)
+
+- `lock extend --until`: moves the end of the active reservation to a later time (owner or administrator; only
+  later, at most `MAX_DAYS` from now). Banner and end timer are swapped together and restored if the timer fails.
+- `lock tune apply|restore|status|cpus`: optional preparation of the machine for timing, valid during a reservation:
+  measurement cores chosen from the real topology (hybrid CPUs, sparse core ids), SMT sibling off, everything else
+  (system, other users, new logins) confined with `AllowedCPUs`, turbo off, governor `performance`, timers and
+  unattended-upgrades stopped, owner's processes out of swap, optional memory cap. Every change is recorded with its
+  previous value in `/run/lock-tune.state` before it is made and undone by `restore`, `stop`, the end timer, a failure
+  in the middle of `apply`, or a reboot. `tune status` checks that it still holds and reads frequency, temperature
+  and throttling counters; `tune cpus` prints the CPUs in the `taskset` format.
+- Warning 24 h before the end: `wall` to the owner's sessions and a mail to the owner's local account (a second
+  transient timer, rescheduled by `extend`; a failure to send is only logged). `lock status` shows the time left and a
+  summary of the preparation.
+- `/var/log/lock.log`: one line per start, extend, stop, tune apply and tune restore.
+- `lock help` is now the full manual (Portuguese); new settings `TUNE_KEEP_TIMERS`, `TUNE_MIN_REST`,
+  `TUNE_MEM_RESERVE` (defaults in the script, so an existing `/etc/lock.conf` keeps working).
+- The internal `stop --timer` and `stop --boot` now wait for the command lock (up to 120 s) instead of giving up, so
+  a reservation always ends; user commands still refuse when another one is running.
+- `start` refuses while a previous preparation was not undone. `install.sh` creates `/var/log/lock.log` and, on
+  `--uninstall`, undoes an active preparation first.
+- Not done, and why: confining the owner's own sessions to the rest by default is impossible without root (a process
+  cannot leave its cgroup's cpuset, so `taskset` on the measurement CPUs would fail); the help tells the owner to
+  pin the harness to the rest and each run to the measurement CPUs.
+
 ## 1.0.0 (2026-10-25)
 
 First public release, in production on one lab server (Ubuntu 26.04) since 2026-10-25.
