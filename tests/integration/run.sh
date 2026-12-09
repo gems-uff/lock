@@ -97,6 +97,43 @@ echo "$out" | grep >/dev/null "bob=" || fail "CPU report should name bob: $out"
 pkill -u bob -f 'while :' || true; wait || true
 ok "CPU in use by another user blocks start"
 
+echo "# extend and tune"
+list_timers() { systemctl list-units --type=timer --state=active --plain --no-legend | awk '{print $1}' | sort; }
+end=$(brt -d "+10 min" '+%Y-%m-%d %H:%M')
+new=$(brt -d "+40 min" '+%Y-%m-%d %H:%M')
+as alice sudo -n lock start --until "$end" >/dev/null || fail "start for the extend and tune tests"
+if as bob sudo -n lock extend --until "$new" 2>/dev/null; then fail "bob extended alice's reservation"; fi
+as alice sudo -n lock extend --until "$new" | grep >/dev/null "estendida até $(brt -d "$new" '+%d/%m/%Y %H:%M')" || fail "extend by alice"
+lock status | grep >/dev/null "até $(brt -d "$new" '+%d/%m/%Y %H:%M') (hora de Brasília)" || fail "status after extend"
+login_refused_with_banner bob && grep >/dev/null "$(brt -d "$new" '+%d/%m/%Y %H:%M')" "$K/err" || fail "banner after extend (no sshd reload)"
+next=$(gdate -d "$(systemctl show lock-stop.timer -p NextElapseUSecRealtime --value)" +%s)
+[ "$(( next - $(brt -d "$new" +%s) ))" -le 2 ] && [ "$(( $(brt -d "$new" +%s) - next ))" -le 2 ] || fail "lock-stop.timer was not moved to the new end"
+ok "extend moves the end, the banner and the timer; only the owner or an administrator may do it"
+
+timers_before=$(list_timers)
+cpuset_before=$(systemctl show system.slice -p AllowedCPUs --value)
+for _ in $(seq 30); do pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null || break; sleep 2; done
+as alice sudo -n lock tune apply --sibling on --turbo keep --governor keep --swap on --mem none || fail "tune apply"
+rest=$(lock tune cpus --rest)
+[ "$(cat /sys/fs/cgroup/system.slice/cpuset.cpus.effective)" = "$rest" ] || fail "system.slice not confined to $rest"
+lock tune status -q || fail "tune status -q after apply"
+left=$(list_timers | grep -vx -e lock-stop.timer -e lock-warn.timer -e sysstat-collect.timer || true)
+[ -z "$left" ] || fail "timers still active: $left"
+# the owner's own slice is not confined (a login of the owner gets all CPUs); other users' slices are
+grep -qx "AllowedCPUs=$rest" /run/systemd/system/user-.slice.d/40-lock-tune.conf || fail "model drop-in for new user slices"
+grep -qx "AllowedCPUs=" "/run/systemd/system/user-$(id -u alice).slice.d/40-lock-tune.conf" || fail "the owner's slice must be exempt"
+ok "tune apply confines the system, exempts the owner and stops the timers"
+as alice sudo -n lock tune restore | grep >/dev/null "Preparo desfeito" || fail "tune restore"
+[ "$(systemctl show system.slice -p AllowedCPUs --value)" = "$cpuset_before" ] || fail "AllowedCPUs of system.slice not restored"
+[ "$(list_timers)" = "$timers_before" ] || fail "timers not restored"
+[ ! -e /run/lock-tune.state ] && ! lock tune status -q || fail "state after restore"
+as alice sudo -n lock tune apply --sibling on --turbo keep --governor keep --swap on >/dev/null || fail "second tune apply"
+as alice sudo -n lock stop >/dev/null
+[ ! -e /run/lock-tune.state ] && [ ! -e /etc/lock.state ] || fail "stop did not undo the tune"
+[ "$(systemctl show system.slice -p AllowedCPUs --value)" = "$cpuset_before" ] || fail "AllowedCPUs after stop"
+grep >/dev/null "tune restore" /var/log/lock.log && grep >/dev/null "| extend |" /var/log/lock.log || fail "/var/log/lock.log"
+ok "tune restore and stop undo the preparation; the history is in /var/log/lock.log"
+
 echo "# timer"
 now=$(date +%s)
 end=$(brt -d "@$(( (now / 60 + 3) * 60 ))" '+%Y-%m-%d %H:%M')     # a minute boundary 2-3 min away
