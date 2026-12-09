@@ -95,7 +95,9 @@ put everything back, and a failure in the middle of `apply` undoes what was done
 only redoes what drifted; with different options it asks for a `restore` first. Hardware controls the machine lacks
 are recorded as unavailable and skipped with a warning. `tune status` exits 0 when the preparation is applied and
 still holds and 1 otherwise (`-q`: only the exit code; `--load` also samples other users' CPU), which lets a harness
-discard runs made without it.
+discard runs made without it. If a `restore` cannot finish (an item that has no way back), an administrator can run
+`sudo lock tune restore --force`: it tries everything, lists what did not come back and discards the state anyway. A
+timer or service that vanished or was masked since the `apply` counts as undone, with a warning in the log.
 
 The owner is exempt from the confinement on purpose: a process cannot leave its cgroup's `cpuset` without root, so
 if the owner's own sessions were confined to the rest, `taskset -c <measurement CPUs>` would fail with "Invalid

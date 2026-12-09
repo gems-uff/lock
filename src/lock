@@ -490,6 +490,9 @@ tune_choose() {
 
 st() { printf '%s=%s\n' "$1" "$2" >> "$TUNE_STATE"; }
 sget() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { v = substr($0, length(k) + 2) } END { print v }' "$TUNE_STATE" 2>/dev/null; }
+# the "confinar" rows are unit|AllowedCPUs|file-existed; systemctl prints several ranges separated by blanks ("0-3 5-7"),
+# which would split a row: blanks become commas (also in a state file written before this was fixed)
+confinar_rows() { sget_all confinar | tr ' ' ,; }
 sget_all() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { print substr($0, length(k) + 2) }' "$TUNE_STATE" 2>/dev/null; }
 # writes a value to a /sys file and reads it back: the kernel may accept and adjust it
 # (test hook: with LOCK_TEST_ROOT, $ROOT/stub/on_sys_write may imitate what the kernel does after a write, such as
@@ -643,7 +646,7 @@ step_governor() {
 step_confine() {
     local u row wq
     if [ "$REAPPLY" = 1 ]; then
-        for row in $(sget_all confinar); do
+        for row in $(confinar_rows); do
             u=${row%%|*}; systemctl set-property --runtime "$u" "AllowedCPUs=$R" || fail_step "não consegui confinar $u" || return 1
         done
         return 0
@@ -663,10 +666,10 @@ step_confine() {
     printf '# written by lock tune apply; removed by lock tune restore (the owner is not confined)\n[Slice]\nAllowedCPUs=\n' > "$d2/40-lock-tune.conf"
     for u in $units; do
         [[ "$u" =~ ^[A-Za-z0-9@_.:-]+\.(slice|scope)$ ]] || continue
-        st confinar "$u|$(systemctl show -p AllowedCPUs --value "$u" 2>/dev/null)|$([ -e "$ROOT/run/systemd/system.control/$u.d/50-AllowedCPUs.conf" ] && echo 1 || echo 0)"
+        st confinar "$u|$(systemctl show -p AllowedCPUs --value "$u" 2>/dev/null | tr ' ' ,)|$([ -e "$ROOT/run/systemd/system.control/$u.d/50-AllowedCPUs.conf" ] && echo 1 || echo 0)"
     done
     systemctl daemon-reload || fail_step "systemctl daemon-reload falhou" || return 1
-    for row in $(sget_all confinar); do
+    for row in $(confinar_rows); do
         u=${row%%|*}; systemctl set-property --runtime "$u" "AllowedCPUs=$R" || fail_step "não consegui confinar $u" || return 1
     done
     st confinado "$units"
@@ -752,7 +755,7 @@ tune_undo() {
         [ "$(cat "$f" 2>/dev/null)" = 1 ] || wsys "$f" 1 || { echo "lock: AVISO: não consegui religar a CPU $n" >&2; fails=$((fails + 1)); }
     done
     # confinement
-    for row in $(sget_all confinar); do
+    for row in $(confinar_rows); do
         u=${row%%|*}; v=${row#*|}; p=${v%%|*}; f=${v#*|}
         systemctl set-property --runtime "$u" "AllowedCPUs=$p" 2>/dev/null \
             || { echo "lock: AVISO: não consegui restaurar AllowedCPUs de $u" >&2; fails=$((fails + 1)); }
@@ -794,7 +797,14 @@ tune_undo() {
     done
     # timers and services (the ones that missed their time run right away)
     for u in $(sget_all servico_parado) $(sget_all timer_parado); do
-        systemctl start "$u" 2>/dev/null || { echo "lock: AVISO: não consegui religar $u" >&2; fails=$((fails + 1)); }
+        systemctl start "$u" 2>/dev/null && continue
+        # a unit that no longer exists or was masked since the apply cannot come back: nothing left to undo
+        case "$(systemctl show -p LoadState --value "$u" 2>/dev/null)" in
+            not-found|masked)
+                echo "lock: AVISO: $u não existe mais ou foi mascarado; não há o que religar" >&2
+                log_event aviso "restore: $u sumiu ou foi mascarado desde o apply" ;;
+            *) echo "lock: AVISO: não consegui religar $u" >&2; fails=$((fails + 1)) ;;
+        esac
     done
     [ "$fails" -eq 0 ]
 }
@@ -940,10 +950,32 @@ tune_affinity_warn() {
 
 tune_restore() {
     need_root tune restore
-    [ $# -eq 0 ] || die "uso: sudo lock tune restore"
+    local force=0 dono out rc
+    case "${1:-}" in
+        "") ;;
+        --force) force=1; shift ;;
+    esac
+    [ $# -eq 0 ] || die "uso: sudo lock tune restore [--force]"
     serialize
     [ -e "$TUNE_STATE" ] || { echo "Nenhum preparo aplicado (nada a desfazer)."; return 0; }
-    local dono; dono=$(sget dono)
+    dono=$(sget dono)
+    if [ "$force" = 1 ]; then
+        if [ -n "${SUDO_USER:-}" ] && ! is_admin "$SUDO_USER"; then
+            die "restore --force é só para administradores ($ADMINS)."
+        fi
+        out=$(tune_undo 2>&1); rc=$?
+        [ -z "$out" ] || printf '%s\n' "$out" >&2
+        rm -f "$TUNE_STATE"
+        if [ "$rc" -eq 0 ]; then
+            log_event "tune restore" "dono=$dono --force ok"
+            echo "Preparo desfeito: tudo voltou ao valor anterior."
+        else
+            log_event "tune restore" "dono=$dono --force; NÃO voltaram: $(printf '%s' "$out" | sed 's/^lock: AVISO: //' | tr '\n' ';')"
+            echo "lock: o estado do preparo foi descartado, mas os itens listados acima NÃO voltaram; corrija-os à mão." >&2
+            return 1
+        fi
+        return 0
+    fi
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$dono" ] && ! is_admin "$SUDO_USER"; then
         die "o preparo é de $dono; só quem reservou ou um administrador ($ADMINS) pode desfazê-lo."
     fi
@@ -953,7 +985,7 @@ tune_restore() {
         echo "Preparo desfeito: tudo voltou ao valor anterior."
     else
         log_event "tune restore" "dono=$dono FALHOU em algum item; estado mantido"
-        die "alguns itens não voltaram (veja os avisos acima); o estado foi mantido. Rode de novo: sudo lock tune restore"
+        die "alguns itens não voltaram (veja os avisos acima); o estado foi mantido. Rode de novo: sudo lock tune restore (se um item não tem como voltar, um administrador pode descartar o estado com: sudo lock tune restore --force)"
     fi
 }
 
@@ -978,7 +1010,7 @@ tune_check() {
         [ "$got" = 0 ] || { echo "divergencia=cpu_ligada:$n"; c=$((c + 1)); }
     done
     r=$(compress "$(expand "$(sget cpus_resto)")")
-    for row in $(sget_all confinar); do
+    for row in $(confinar_rows); do
         u=${row%%|*}
         case "$u" in user-*.slice) p=$CGROUP/user.slice/$u ;; *) p=$CGROUP/$u ;; esac
         [ -r "$p/cpuset.cpus.effective" ] || continue
@@ -1071,7 +1103,7 @@ SINOPSE
     sudo lock tune apply [--cores <n> | --cpus <lista>] [--sibling off|on] [--confine on|off]
                          [--turbo off|keep] [--governor performance|keep] [--timers stop|keep]
                          [--keep-timer <timer>]... [--swap off|on] [--mem <tamanho>|none]
-    sudo lock tune restore
+    sudo lock tune restore [--force]
     lock tune status [-q] [--load]
     lock tune cpus [--rest]
     lock help
@@ -1124,9 +1156,11 @@ COMANDOS
         novo com as mesmas opções só reaplica o que tiver mudado desde então; com opções
         diferentes, recusa (rode tune restore antes).
 
-    tune restore
+    tune restore [--force]
         Volta ao valor anterior tudo o que o tune apply mudou. Quem reservou ou um administrador.
-        Sem preparo aplicado, não faz nada.
+        Sem preparo aplicado, não faz nada. --force (só administradores): tenta tudo, lista o que
+        não voltou e descarta o estado mesmo assim; para um preparo que o restore comum não consegue
+        desfazer.
 
     tune status [-q] [--load]
         Mostra o que foi aplicado e o estado anterior, confere se a máquina continua assim e lê
@@ -1261,7 +1295,7 @@ uso: sudo lock start --until "AAAA-MM-DD HH:MM"    reserva a máquina até a hor
      sudo lock extend --until "AAAA-MM-DD HH:MM"   muda o fim da reserva ativa para mais tarde
      sudo lock stop                                encerra a reserva (quem reservou ou um administrador)
      lock status                                   mostra a reserva ativa
-     sudo lock tune apply|restore                  prepara a máquina para medir tempo / desfaz
+     sudo lock tune apply|restore [--force]        prepara a máquina para medir tempo / desfaz
      lock tune status|cpus                         confere o preparo / mostra as CPUs de medição
      lock help                                     o manual completo; lock --version
 EOF

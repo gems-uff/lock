@@ -392,6 +392,80 @@ cpus_of() { as alice tune apply "$@"; [ "$status" -eq 0 ] || { echo "$output" >&
     [ ! -e "$R/run/lock-tune.state" ]
 }
 
+@test "restore treats a timer that vanished or was masked as done, with a warning in the log" {
+    tune_setup phoenix
+    as alice tune apply
+    echo not-found > "$R/stub/prop_anacron.timer_LoadState"
+    echo masked > "$R/stub/prop_fstrim.timer_LoadState"
+    printf '%s\n' "systemctl start anacron.timer" "systemctl start fstrim.timer" > "$R/stub/systemctl_fail"
+    as alice tune restore
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"anacron.timer não existe mais ou foi mascarado"* ]]
+    [[ "$output" == *"fstrim.timer não existe mais ou foi mascarado"* ]]
+    [ ! -e "$R/run/lock-tune.state" ]
+    grep -q "| aviso | restore: anacron.timer sumiu" "$R/var/log/lock.log"
+}
+
+@test "restore still fails for a timer that exists but does not start" {
+    tune_setup phoenix
+    as alice tune apply
+    echo "systemctl start anacron.timer" > "$R/stub/systemctl_fail"
+    as alice tune restore
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"não consegui religar anacron.timer"* ]]
+    [ -e "$R/run/lock-tune.state" ]
+}
+
+@test "AllowedCPUs with several ranges (blank separated in systemctl show) is stored with commas and restored" {
+    tune_setup phoenix
+    echo "0-3 5-7" > "$R/stub/prop_system.slice_AllowedCPUs"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    grep -qx "confinar=system.slice|0-3,5-7|0" "$R/run/lock-tune.state"
+    as alice tune restore
+    [ "$status" -eq 0 ]
+    [ "$(cat "$R/stub/prop_system.slice_AllowedCPUs")" = "0-3,5-7" ]
+    [ ! -e "$R/run/lock-tune.state" ]
+}
+
+@test "a state file written with blank separated ranges is still restored and checked" {
+    tune_setup phoenix
+    as alice tune apply
+    sed -i 's/^confinar=system.slice|.*|0$/confinar=system.slice|0-3 5-7|0/' "$R/run/lock-tune.state"
+    as alice tune restore
+    [ "$status" -eq 0 ]
+    [ "$(cat "$R/stub/prop_system.slice_AllowedCPUs")" = "0-3,5-7" ]
+}
+
+@test "restore --force tries everything, lists what did not come back and discards the state" {
+    tune_setup phoenix
+    as alice tune apply
+    chmod 444 "$R/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor"
+    as alice tune restore --force
+    [ "$status" -eq 1 ]; [[ "$output" == *"só para administradores"* ]]
+    [ -e "$R/run/lock-tune.state" ]
+    as admin tune restore --force
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"não consegui restaurar o governor da CPU 3"* ]]
+    [[ "$output" == *"o estado do preparo foi descartado"*"NÃO voltaram"* ]]
+    [ ! -e "$R/run/lock-tune.state" ]
+    [ "$(cat "$R/sys/devices/system/cpu/cpu4/cpufreq/scaling_governor")" = powersave ]   # the others came back
+    [ "$(cat "$R/sys/devices/system/cpu/cpu11/online")" = 1 ]
+    grep -q "| tune restore | dono=alice --force; NÃO voltaram: .*governor da CPU 3" "$R/var/log/lock.log"
+}
+
+@test "restore --force without failures says everything came back; without a preparation it does nothing" {
+    tune_setup phoenix
+    as admin tune restore --force
+    [ "$status" -eq 0 ]; [[ "$output" == *"Nenhum preparo"* ]]
+    as alice tune apply
+    as admin tune restore --force
+    [ "$status" -eq 0 ]; [[ "$output" == *"tudo voltou ao valor anterior"* ]]
+    [ ! -e "$R/run/lock-tune.state" ]
+    as admin tune restore --bogus
+    [ "$status" -eq 1 ]; [[ "$output" == *"uso: sudo lock tune restore [--force]"* ]]
+}
+
 # ---------------------------------------------------------------- failure in the middle: nothing stays applied
 
 failing_step() {   # failing_step LABEL SETUP-COMMAND

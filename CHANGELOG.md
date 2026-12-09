@@ -23,6 +23,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   a reservation always ends; user commands still refuse when another one is running.
 - `start` refuses while a previous preparation was not undone. `install.sh` creates `/var/log/lock.log` and, on
   `--uninstall`, undoes an active preparation first.
+- `lock tune restore --force` (administrators only): tries every item, lists what did not come back and discards the
+  state. A plain restore treats a stopped timer or service that no longer exists or was masked as done (warning in
+  the log) and handles `AllowedCPUs` with several ranges (systemd prints them separated by blanks).
 - Not done, and why: confining the owner's own sessions to the rest by default is impossible without root (a process
   cannot leave its cgroup's cpuset, so `taskset` on the measurement CPUs would fail); the help tells the owner to
   pin the harness to the rest and each run to the measurement CPUs.

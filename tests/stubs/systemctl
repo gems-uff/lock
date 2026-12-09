@@ -2,7 +2,8 @@
 # test double for systemctl: records the call in $LOCK_TEST_ROOT/calls.log and answers from files in $LOCK_TEST_ROOT/stub:
 #   timers, units_top, slices   output of the matching "list-units" (one unit per line, name first)
 #   active                      units that "is-active" reports as active (one per line); stop removes, start adds
-#   prop_UNIT_PROPERTY          what "show -p PROPERTY --value UNIT" prints (default: empty for AllowedCPUs, else infinity)
+#   prop_UNIT_PROPERTY          what "show -p PROPERTY --value UNIT" prints (default: empty for AllowedCPUs, loaded for
+#                               LoadState, else infinity)
 #   systemctl_fail              fixed strings; a call that contains any of them fails with status 1
 # set-property writes prop_UNIT_PROPERTY and a drop-in under run/systemd/system.control, like systemd does.
 echo "systemctl $*" >> "$LOCK_TEST_ROOT/calls.log"
@@ -19,6 +20,7 @@ case "$1" in
         prop=$3; unit=${*: -1}
         if [ -e "$S/prop_${unit}_$prop" ]; then cat "$S/prop_${unit}_$prop"
         elif [ "$prop" = AllowedCPUs ]; then echo
+        elif [ "$prop" = LoadState ]; then echo loaded
         else echo infinity; fi ;;
     is-active)
         shift; [ "$1" = -q ] && shift
