@@ -31,6 +31,10 @@ Federal Fluminense). Translations are welcome.
 
 ## How it works
 
+Any user of the machine can run `sudo lock`, without a password and without being in the `sudo` group. The installer
+adds a sudoers rule for this one command (`/etc/sudoers.d/80-lock`); it grants nothing else. Nobody needs to ask an
+administrator for permission to reserve the machine.
+
 `sudo lock start --until "YYYY-MM-DD HH:MM"`
 
 1. **Checks, never kills.** It refuses (exit code 1, saying why) if a reservation is already active, or if other
@@ -75,7 +79,7 @@ The installer checks the requirements and the sshd configuration, then installs:
 |---|---|
 | `/usr/local/bin/lock` | the command |
 | `/etc/lock.conf` | administrators and limits; written on the first install and never overwritten |
-| `/etc/sudoers.d/80-lock` | lets every user run `lock` as root (validated with `visudo` before it is put in place) |
+| `/etc/sudoers.d/80-lock` | lets every user run `lock`, and only `lock`, as root without a password (validated with `visudo`) |
 | `/etc/update-motd.d/05-lock` | shows an active reservation at login |
 | `/etc/systemd/system/lock-cleanup.service` | ends any reservation at boot, before sshd |
 
