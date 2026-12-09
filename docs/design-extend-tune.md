@@ -888,3 +888,19 @@ systemctl list-units --type=slice --plain --no-legend | awk '{print $1}' | grep 
   unidade), manter como está (o help já manda fixar harness e tmux no resto) e documentar o motivo.
 - Teste real: pegasus numa janela livre; phoenix na janela do João Pedro (o Leo reserva antes dele, instala,
   testa, encerra); griffin depois que o heleno terminar.
+
+## 6. Estado da implementação (09/12/2026, 01:30)
+
+- Ramo `feat/extend-tune`: implementação (7 commits), revisão `/code-review high` (Opus) com 7 achados
+  confirmados e 4 plausíveis, todos corrigidos (6 commits, 124 testes bats, shellcheck limpo); CI verde nos dois
+  jobs (lint/unit e e2e com sshd, systemd e sudo reais). Sem PR nem merge no `main`.
+- Teste real na **pegasus** (09/12 00:38–01:10): ciclo completo (start, tune apply com padrões, apply repetido,
+  taskset, extend, tune restore, apply + stop) passou; o estado da máquina voltou idêntico ao de referência. O
+  `lock` da pegasus voltou à 1.0.0 (a 1.1.0 só fica instalada depois de testada também na phoenix); ficou o
+  `/var/log/lock.log` com o histórico do teste e as cópias em `/root/lock-1.0-backup` e `/root/lock.conf-backup`.
+- **phoenix** não testada: agenda com "João Pedro (MEDE TEMPO)" de 07/12 a 25/12. **griffin** não testada (em uso).
+- Não testado ainda: fim natural pelo timer, opções fora do padrão (`--sibling on`, `--cores N`, `--mem`),
+  login de outro usuário barrado, aviso de 24 h (reserva de teste tinha menos de 24 h, então não há
+  `lock-warn.timer`: comportamento previsto), comportamento depois de reboot.
+- Observação do teste: o `apt-daily.service` disparou logo depois do `start` e o primeiro `tune apply` foi
+  recusado por ~4 min (apt baixando pacotes). Recusa correta; avaliar esperar com limite de tempo.
