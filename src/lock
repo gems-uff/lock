@@ -2,19 +2,27 @@
 # lock: exclusive machine reservation for people who measure running time on shared Linux servers.
 #
 #   sudo lock start --until "YYYY-MM-DD HH:MM"   reserve the machine for the caller until the given time
+#   sudo lock extend --until "YYYY-MM-DD HH:MM"  move the end of the active reservation to a later time
 #   sudo lock stop                               end the reservation (owner or administrator; idempotent)
 #   lock status                                  show whether there is a reservation, whose, and until when
+#   sudo lock tune apply|restore                 prepare the machine for timing (cores, turbo, governor, timers...)
+#   lock tune status|cpus                        show what the preparation did; print the CPUs to pin to
 #
 # start refuses if a reservation is active, or if other users are using CPU above CPU_LIMIT (sampled for 2 s),
 # have processes on the GPU, or have running Docker containers; it never kills anything. While the reservation
 # holds, sshd accepts new logins only from ADMINS (/etc/lock.conf) and the owner, and shows a banner to everyone
 # else; sessions already open keep running. A systemd timer ends the reservation at the given time, and
-# lock-cleanup.service ends any reservation at boot. User-facing messages are in Portuguese (pt-BR).
+# lock-cleanup.service ends any reservation at boot. tune is the optional second level: with a reservation active
+# it reserves cores for the owner, confines the rest of the system to the other cores, turns turbo off, sets the
+# governor, stops the systemd timers and keeps the owner's processes out of swap; every change is recorded in
+# /run/lock-tune.state with its previous value and undone by tune restore, stop, the end of the reservation or a
+# reboot. All values are validated before any effect and the script never runs a command given by the caller.
+# User-facing messages are in Portuguese (pt-BR).
 #
 # https://github.com/gems-uff/lock (MIT License)
 set -u
 
-VERSION=1.0.0
+VERSION=1.1.0
 
 # Test hook: LOCK_TEST_ROOT moves every file this script touches into a sandbox and LOCK_TEST_UID fakes the
 # caller's uid. Both are ignored when the script really runs as root, so they cannot redirect a real reservation.
@@ -28,11 +36,16 @@ CONF=$ROOT/etc/lock.conf
 STATE=$ROOT/etc/lock.state                # "login|end_epoch|Full name"
 DROPIN=$ROOT/etc/ssh/sshd_config.d/00-lock.conf
 BANNER=$ROOT/etc/lock.banner
-MUTEX=$ROOT/run/lock-cmd.lock             # serializes start/stop
+MUTEX=$ROOT/run/lock-cmd.lock             # serializes start/extend/stop/tune apply/tune restore
+TUNE_STATE=$ROOT/run/lock-tune.state      # "key=value" lines: what tune applied and the previous values
+LOG=$ROOT/var/log/lock.log                # history of reservations and preparations
 PROC=$ROOT/proc
+SYS=$ROOT/sys
+CGROUP=$SYS/fs/cgroup
 CRONTABS=$ROOT/var/spool/cron/crontabs
-SELF=/usr/local/bin/lock                  # what the timer runs
-TIMER=lock-stop                           # transient unit created by systemd-run
+SELF=/usr/local/bin/lock                  # what the timers run
+TIMER=lock-stop                           # transient unit created by systemd-run: ends the reservation
+WARN_TIMER=lock-warn                      # transient unit: warns the owner 24 h before the end
 
 # Defaults; /etc/lock.conf overrides them.
 ADMINS=""
@@ -40,8 +53,14 @@ CPU_LIMIT=10                              # % of one core (sum over processes) o
 MAX_DAYS=14                               # longer reservations are treated as typos
 TIMEZONE=America/Sao_Paulo                # --until is read and shown in this zone, whatever the machine's zone
 TIMEZONE_LABEL="hora de Brasília"
+TUNE_KEEP_TIMERS="sysstat-collect.timer"  # timers that tune apply never stops
+TUNE_MIN_REST=2                           # CPUs that must remain for the rest of the system
+TUNE_MEM_RESERVE=4G                       # memory that --mem must leave to the system
 # shellcheck source=etc/lock.conf
 [ -r "$CONF" ] && . "$CONF"
+# a damaged value must not turn into an arithmetic error half way through a tune
+[[ "$TUNE_MIN_REST" =~ ^[1-9][0-9]?$ ]] || TUNE_MIN_REST=2
+[[ "$TUNE_MEM_RESERVE" =~ ^[1-9][0-9]{0,6}[MG]$ ]] || TUNE_MEM_RESERVE=4G
 
 DATE="date"                               # Ubuntu 26.04 ships uutils date; GNU date stays available as gnudate
 command -v gnudate >/dev/null 2>&1 && DATE=gnudate
@@ -52,7 +71,62 @@ full_name() { local n; n=$(getent passwd "$1" | cut -d: -f5 | cut -d, -f1); echo
 is_admin() { case " $ADMINS " in *" $1 "*) return 0 ;; esac; return 1; }
 allowed() { if is_admin "$1"; then echo "$ADMINS"; else echo "${ADMINS:+$ADMINS }$1"; fi; }
 need_root() { [ "$MY_UID" = 0 ] || die "rode com sudo: sudo lock $*"; }
-serialize() { exec 9>"$MUTEX"; flock -n 9 || die "outro lock start/stop está em andamento; tente de novo"; }
+# user commands refuse when another one is running; the internal modes (timer, boot) wait, so a reservation always ends
+serialize() {
+    exec 9>"$MUTEX"
+    if [ "${1:-}" = wait ]; then flock -w 120 9 || die "não consegui a trava de $MUTEX em 120 s"
+    else flock -n 9 || die "outro comando do lock está em andamento; tente de novo"; fi
+}
+# one line per event in /var/log/lock.log; a failure to write must never break a command
+log_event() {
+    local ev=$1; shift
+    { printf '%s | %s | %s | %s | %s\n' "$($DATE '+%F %T %z')" "$(hostname)" "${SUDO_USER:-root}" "$ev" "$*" >> "$LOG"; } 2>/dev/null || true
+}
+# "3 d 4 h", "2 h 5 min" or "12 min" for $1 seconds
+span() {
+    local s=$1 d h m
+    [ "$s" -gt 0 ] || { echo "menos de 1 min"; return; }
+    d=$((s / 86400)); h=$((s % 86400 / 3600)); m=$((s % 3600 / 60))
+    if [ "$d" -gt 0 ]; then echo "$d d $h h"; elif [ "$h" -gt 0 ]; then echo "$h h $m min"; else echo "$((m > 0 ? m : 1)) min"; fi
+}
+# the owner or an administrator may change the reservation; root without sudo may too
+owner_or_admin() {   # $1 = owner, $2 = full name, $3 = verb
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$1" ] && ! is_admin "$SUDO_USER"; then
+        die "a reserva é de $2 ($1); só quem reservou ou um administrador ($ADMINS) pode $3."
+    fi
+}
+write_banner() {   # $1 = file, $2 = full name, $3 = end epoch
+    printf '%s está medindo tempo em %s até %s (%s), conforme a agenda da máquina.\nEm caso de urgência, fale com %s.\n' \
+        "$2" "$(hostname)" "$(when "$3")" "$TIMEZONE_LABEL" "$2" > "$1"
+}
+# transient timers: the end of the reservation (guaranteed undo) and the warning 24 h before it
+schedule_end() {   # $1 = owner, $2 = end epoch
+    systemctl stop "$TIMER.timer" 2>/dev/null; systemctl reset-failed "$TIMER.service" "$TIMER.timer" 2>/dev/null
+    systemd-run --quiet --unit="$TIMER" --description="lock: fim da reserva de $1" --timer-property=AccuracySec=1s \
+        --on-calendar="$(TZ=UTC $DATE -d "@$2" '+%Y-%m-%d %H:%M:%S') UTC" "$SELF" stop --timer
+}
+schedule_warn() {   # $1 = owner, $2 = end epoch; a reservation of less than 24 h gets no warning
+    systemctl stop "$WARN_TIMER.timer" 2>/dev/null; systemctl reset-failed "$WARN_TIMER.service" "$WARN_TIMER.timer" 2>/dev/null
+    [ $(($2 - 86400)) -gt $(($($DATE +%s) + 60)) ] || return 0
+    systemd-run --quiet --unit="$WARN_TIMER" --description="lock: aviso de 24 h antes do fim da reserva de $1" \
+        --timer-property=AccuracySec=1s --on-calendar="$(TZ=UTC $DATE -d "@$(($2 - 86400))" '+%Y-%m-%d %H:%M:%S') UTC" \
+        "$SELF" warn --timer
+}
+# --until "YYYY-MM-DD HH:MM" (also --until=...), shared by start and extend; sets UNTIL
+parse_until() {   # $1 = command name, rest = its arguments
+    local cmd=$1; shift; UNTIL=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --until) [ $# -ge 2 ] || die "--until precisa de um valor"; UNTIL="$2"; shift 2 ;;
+            --until=*) UNTIL="${1#--until=}"; shift ;;
+            *) die "argumento desconhecido: $1 (uso: sudo lock $cmd --until \"AAAA-MM-DD HH:MM\")" ;;
+        esac
+    done
+    [ -n "$UNTIL" ] || die "uso: sudo lock $cmd --until \"AAAA-MM-DD HH:MM\" ($TIMEZONE_LABEL)"
+    [[ "$UNTIL" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}$ ]] \
+        || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
+}
+
 reload_ssh() {
     sshd -t || return 1
     systemctl try-reload-or-restart ssh.service 2>/dev/null || systemctl try-reload-or-restart sshd.service 2>/dev/null
@@ -97,6 +171,8 @@ cmd_status() {
         IFS='|' read -r owner end name < "$STATE"
         echo "Reserva ativa em $(hostname): $name ($owner) está medindo tempo até $(when "$end") ($TIMEZONE_LABEL)."
         echo "Logins por ssh só para: $(allowed "$owner"). Em caso de urgência, fale com $name."
+        echo "Faltam $(span $((end - $($DATE +%s))))."
+        [ -r "$TUNE_STATE" ] && tune_summary
         if [ "$MY_UID" = 0 ] && [ -t 1 ]; then
             systemctl list-timers "$TIMER.timer" --no-pager --no-legend 2>/dev/null | sed 's/^/  timer: /'
         fi
@@ -107,21 +183,12 @@ cmd_status() {
 
 cmd_start() {
     need_root start "$@"
-    local until="" owner name now end
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --until) [ $# -ge 2 ] || die "--until precisa de um valor"; until="$2"; shift 2 ;;
-            --until=*) until="${1#--until=}"; shift ;;
-            *) die "argumento desconhecido: $1 (uso: sudo lock start --until \"AAAA-MM-DD HH:MM\")" ;;
-        esac
-    done
-    [ -n "$until" ] || die "uso: sudo lock start --until \"AAAA-MM-DD HH:MM\" ($TIMEZONE_LABEL)"
-    [[ "$until" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}$ ]] \
-        || die "não entendi a hora \"$until\"; use AAAA-MM-DD HH:MM"
+    local owner name now end
+    parse_until start "$@"
     serialize
     owner="${SUDO_USER:-root}"; name=$(full_name "$owner")
     now=$($DATE +%s)
-    end=$(TZ=$TIMEZONE $DATE -d "$until" +%s 2>/dev/null) || die "não entendi a hora \"$until\"; use AAAA-MM-DD HH:MM"
+    end=$(TZ=$TIMEZONE $DATE -d "$UNTIL" +%s 2>/dev/null) || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
     [ "$end" -gt $((now + 60)) ] || die "o fim ($(when "$end")) já passou ou é daqui a menos de 1 min"
     [ "$end" -le $((now + MAX_DAYS * 86400)) ] || die "reserva de mais de $MAX_DAYS dias; confira a data"
 
@@ -130,6 +197,10 @@ cmd_start() {
     if [ -r "$STATE" ]; then
         IFS='|' read -r d f n < "$STATE"
         echo "Já há reserva ativa: $n ($d) até $(when "$f") ($TIMEZONE_LABEL)." >&2; failed=1
+    fi
+    if [ -e "$TUNE_STATE" ]; then
+        echo "Sobrou um preparo (tune) de uma reserva anterior que não foi desfeito; um administrador deve rodar: sudo lock tune restore" >&2
+        failed=1
     fi
     local cpu
     cpu=$(cpu_others "$owner")
@@ -169,49 +240,132 @@ cmd_start() {
     [ -n "$others" ] && notes="$notes\n  - crontabs de: $others(continuam rodando)"
 
     # 2. logins: AllowUsers applies to new logins; whoever is already in stays
-    printf '%s está medindo tempo em %s até %s (%s), conforme a agenda da máquina.\nEm caso de urgência, fale com %s.\n' \
-        "$name" "$(hostname)" "$(when "$end")" "$TIMEZONE_LABEL" "$name" > "$BANNER"
+    write_banner "$BANNER" "$name" "$end"
     printf '# written by lock start at %s; removed by lock stop\nAllowUsers %s\nBanner %s\n' \
         "$($DATE '+%F %T')" "$(allowed "$owner")" "$BANNER" > "$DROPIN"
     if ! reload_ssh; then rm -f "$DROPIN" "$BANNER"; reload_ssh; die "o sshd recusou a configuração; nada foi aplicado."; fi
     echo "$owner|$end|$name" > "$STATE"     # /etc/update-motd.d/05-lock shows the reservation while this file exists
 
     # 4. guaranteed undo: a timer at the end time (lock-cleanup.service covers reboots)
-    systemctl stop "$TIMER.timer" 2>/dev/null; systemctl reset-failed "$TIMER.service" "$TIMER.timer" 2>/dev/null
-    systemd-run --quiet --unit="$TIMER" --description="lock: fim da reserva de $owner" --timer-property=AccuracySec=1s \
-        --on-calendar="$(TZ=UTC $DATE -d "@$end" '+%Y-%m-%d %H:%M:%S') UTC" "$SELF" stop --timer \
+    schedule_end "$owner" "$end" \
         || echo "lock: AVISO: não consegui agendar o fim automático; rode 'sudo lock stop' ao terminar." >&2
+    schedule_warn "$owner" "$end" || echo "lock: AVISO: não consegui agendar o aviso de 24 h antes do fim." >&2
 
     # 3. notice
     wall "$(cat "$BANNER")" 2>/dev/null
+    log_event start "dono=$owner fim=$(when "$end")"
     echo "Reserva feita: $name ($owner) até $(when "$end") ($TIMEZONE_LABEL). Logins novos só para: $(allowed "$owner")."
     [ -n "$notes" ] && printf 'Atenção:%b\n' "$notes"
     return 0
 }
 
+cmd_extend() {
+    need_root extend "$@"
+    local owner name old_end now end
+    parse_until extend "$@"
+    serialize
+    [ -r "$STATE" ] || die "não há reserva ativa para estender; para reservar: sudo lock start --until \"AAAA-MM-DD HH:MM\""
+    IFS='|' read -r owner old_end name < "$STATE"
+    owner_or_admin "$owner" "$name" "estendê-la"
+    now=$($DATE +%s)
+    end=$(TZ=$TIMEZONE $DATE -d "$UNTIL" +%s 2>/dev/null) || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
+    [ "$end" -gt "$old_end" ] \
+        || die "o novo fim ($(when "$end")) não é depois do atual ($(when "$old_end")); extend só estende (para acabar antes: sudo lock stop)"
+    [ "$end" -le $((now + MAX_DAYS * 86400)) ] \
+        || die "o novo fim ($(when "$end")) fica a mais de $MAX_DAYS dias de agora; estenda de novo mais perto do fim"
+
+    # the banner is swapped atomically (sshd reads it at every connection); the end timer is recreated and, if that
+    # fails, the old banner and the old timer come back, so a failed extend changes nothing
+    write_banner "$BANNER.new" "$name" "$end"
+    cp -p "$BANNER" "$BANNER.old" 2>/dev/null
+    mv -f "$BANNER.new" "$BANNER"
+    if ! schedule_end "$owner" "$end"; then
+        [ -e "$BANNER.old" ] && mv -f "$BANNER.old" "$BANNER"
+        schedule_end "$owner" "$old_end" || echo "lock: AVISO: também não consegui recriar o fim automático antigo; rode 'sudo lock stop' ao terminar." >&2
+        die "não consegui agendar o novo fim; nada mudou."
+    fi
+    rm -f "$BANNER.old"
+    echo "$owner|$end|$name" > "$STATE.new" && mv -f "$STATE.new" "$STATE"
+    schedule_warn "$owner" "$end" || echo "lock: AVISO: não consegui agendar o aviso de 24 h antes do fim." >&2
+    log_event extend "dono=$owner fim_antes=$(when "$old_end") fim=$(when "$end")"
+    wall "A reserva de $name ($owner) em $(hostname) foi estendida até $(when "$end") ($TIMEZONE_LABEL)." 2>/dev/null
+    echo "Reserva de $name ($owner) estendida até $(when "$end") ($TIMEZONE_LABEL). Atualize a agenda da máquina."
+    return 0
+}
+
+# sends $2 to every terminal of the sessions of $1 (logind knows the tty; pts/N and ttyN only)
+tell_owner() {
+    local sid uid user seat leader class tty
+    # shellcheck disable=SC2034
+    loginctl list-sessions --no-legend 2>/dev/null | while read -r sid uid user seat leader class tty _; do
+        [ "$user" = "$1" ] && [ "$class" = user ] || continue
+        [[ "$tty" =~ ^(pts/[0-9]+|tty[0-9]+)$ ]] || continue
+        { printf '\r\n%s\r\n' "$2" > "$ROOT/dev/$tty"; } 2>/dev/null || true
+    done
+}
+
+# mail to the owner's local account (it goes outside if ~/.forward says so); a failure is only logged
+mail_owner() {   # $1 = login, $2 = subject, $3 = body
+    local m
+    [[ "$1" =~ ^[a-z_][a-z0-9_.-]*$ ]] || { log_event aviso "login inválido; e-mail não enviado"; return 0; }
+    m=$(command -v mail) || { log_event aviso "sem o comando mail; e-mail a $1 não enviado"; return 0; }
+    printf '%s\n' "$3" | timeout 30 "$m" -s "$2" "$1" >/dev/null 2>&1 || log_event aviso "falha ao enviar o e-mail a $1"
+    return 0
+}
+
+# internal: run by the lock-warn timer 24 h before the end
+cmd_warn() {
+    need_root warn
+    case "${1:-}" in
+        --timer) [ -z "${SUDO_USER:-}" ] || die "--timer é só para o systemd" ;;
+        *) die "comando interno (uso: lock warn --timer)" ;;
+    esac
+    [ -r "$STATE" ] || return 0
+    local owner end name left msg
+    IFS='|' read -r owner end name < "$STATE"
+    left=$((end - $($DATE +%s)))
+    [ "$left" -gt 0 ] && [ "$left" -le 90000 ] || return 0       # a stale timer; the extend replaced it
+    msg="lock: a reserva de $name em $(hostname) termina em $(when "$end") ($TIMEZONE_LABEL), daqui a $(span "$left"). Para continuar, estenda antes: sudo lock extend --until \"AAAA-MM-DD HH:MM\""
+    tell_owner "$owner" "$msg"
+    mail_owner "$owner" "lock: sua reserva em $(hostname) termina em $(span "$left")" "$msg"
+    log_event aviso "dono=$owner fim=$(when "$end") restam=$(span "$left")"
+    return 0
+}
+
 cmd_stop() {
     need_root stop
-    local mode="${1:-}" had=0 owner="" name=""
+    local mode="${1:-}" had=0 owner="" name="" end="" how
     case "$mode" in
         "") ;;
         --timer|--boot) [ -z "${SUDO_USER:-}" ] || die "$mode é só para o systemd" ;;
         *) die "uso: sudo lock stop" ;;
     esac
-    serialize
-    if [ -r "$STATE" ]; then had=1; IFS='|' read -r owner _ name < "$STATE"; fi
-    if [ "$had" = 1 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$owner" ] && ! is_admin "$SUDO_USER"; then
-        die "a reserva é de $name ($owner); só quem reservou ou um administrador ($ADMINS) pode encerrá-la."
+    how=${mode#--}; how=${how:-pedido}
+    if [ -n "$mode" ]; then serialize wait; else serialize; fi
+    if [ -r "$STATE" ]; then had=1; IFS='|' read -r owner end name < "$STATE"; fi
+    [ "$had" = 0 ] || owner_or_admin "$owner" "$name" "encerrá-la"
+    # the preparation goes first; if some item cannot be undone, the reservation still ends and the state stays for
+    # an administrator to run tune restore
+    if [ "$had" = 1 ] && [ "$mode" != --boot ] && [ -e "$TUNE_STATE" ]; then
+        if tune_undo; then
+            rm -f "$TUNE_STATE"; log_event "tune restore" "pelo stop ($how)"
+        else
+            echo "lock: AVISO: o preparo (tune) não foi desfeito por completo; um administrador deve rodar: sudo lock tune restore" >&2
+            log_event "tune restore" "FALHOU no stop; estado mantido"
+        fi
     fi
     rm -f "$DROPIN" "$BANNER" "$STATE"
     # at boot sshd has not started yet (the cleanup unit runs before it) and reads the clean config; reloading
     # from there could deadlock on the queued ssh start job
     if [ "$mode" != --boot ]; then
         reload_ssh || echo "lock: AVISO: sshd -t falhou depois de remover o drop-in; confira /etc/ssh/sshd_config" >&2
+        systemctl stop "$WARN_TIMER.timer" 2>/dev/null; systemctl reset-failed "$WARN_TIMER.service" "$WARN_TIMER.timer" 2>/dev/null
     fi
     if [ "$mode" != --timer ]; then
         systemctl stop "$TIMER.timer" 2>/dev/null; systemctl reset-failed "$TIMER.service" "$TIMER.timer" 2>/dev/null
     fi
     if [ "$had" = 1 ]; then
+        log_event stop "dono=$owner modo=$how"
         [ "$mode" != --boot ] && wall "A reserva de $name ($owner) em $(hostname) terminou; logins liberados." 2>/dev/null
         echo "Reserva de $name ($owner) encerrada; logins liberados."
     else
@@ -220,20 +374,898 @@ cmd_stop() {
     return 0
 }
 
+# ---------------------------------------------------------------- tune: lists of CPUs
+
+CPUDIR=$SYS/devices/system/cpu
+
+# "0-2,4,6-7" -> "0 1 2 4 6 7" (no blanks at the ends: callers take the first CPU with read -r first _)
+expand() {
+    local part a b out="" IFS=,
+    for part in $1; do
+        case "$part" in
+            *-*) a=${part%-*}; b=${part#*-}; while [ "$a" -le "$b" ]; do out="${out:+$out }$a"; a=$((a + 1)); done ;;
+            "") ;;
+            *) out="${out:+$out }$part" ;;
+        esac
+    done
+    printf '%s\n' "$out"
+}
+
+# "0 1 2 4 6 7" (any order, one argument) -> "0-2,4,6-7", the format of taskset -c and AllowedCPUs=
+compress() {
+    # shellcheck disable=SC2086
+    printf '%s\n' $1 | sort -n | awk '
+        NR == 1 { s = p = $1; next }
+        $1 == p + 1 { p = $1; next }
+        { printf "%s%s,", s, (p > s ? "-" p : ""); s = p = $1 }
+        END { if (NR) printf "%s%s\n", s, (p > s ? "-" p : ""); else print "" }'
+}
+
+in_list() { local x; for x in $2; do [ "$x" = "$1" ] && return 0; done; return 1; }
+
+# CPU list -> hexadecimal mask (no 0x), the format of the workqueue cpumask
+mask_of() {
+    local c i max=0 out=""
+    local -a w
+    for c in $(expand "$1"); do
+        i=$((c / 4)); w[i]=$(( ${w[i]:-0} | (1 << (c % 4)) )); [ "$i" -le "$max" ] || max=$i
+    done
+    for ((i = max; i >= 0; i--)); do out="$out$(printf '%x' "${w[i]:-0}")"; done
+    echo "${out:-0}"
+}
+# a mask as the kernel prints it (commas, case, leading zeros) -> comparable form
+hexnorm() { local h; h=$(printf '%s' "${1//,/}" | tr 'A-F' 'a-f'); h=${h#"${h%%[!0]*}"}; echo "${h:-0}"; }
+
+# Chooses the CPUs from the topology in /sys (see docs/design-extend-tune.md, 2.1). Sets M (measurement CPUs),
+# S (siblings to switch off), R (the rest), ALLCPUS and NUCLEOS; dies, before any effect, if the choice is not valid.
+# $1 = number of cores or "", $2 = explicit CPU list or "", $3 = off|on (siblings)
+tune_choose() {
+    local cores=$1 cpus=$2 sibling=$3
+    local online present fast="" n s k t kk why total cand chosen="" nr core0=""
+    local -a core_id sibs
+    local keys=""
+    [ -r "$CPUDIR/online" ] || die "não achei a topologia de CPUs em $CPUDIR/online"
+    online=$(expand "$(cat "$CPUDIR/online")")
+    present=$(expand "$(cat "$CPUDIR/present" 2>/dev/null || cat "$CPUDIR/possible")")
+    [ -r "$SYS/devices/cpu_core/cpus" ] && fast=$(expand "$(cat "$SYS/devices/cpu_core/cpus")")
+    # one physical core per key (its lowest CPU); a CPU switched off is not in the siblings list of the others
+    for n in $online; do
+        s=$(expand "$(cat "$CPUDIR/cpu$n/topology/thread_siblings_list" 2>/dev/null)") || s=""
+        [ -n "$s" ] || s=$n
+        read -r k _ <<< "$s"
+        if [ -z "${sibs[$k]:-}" ]; then
+            sibs[k]=$s; core_id[k]=$(cat "$CPUDIR/cpu$n/topology/core_id" 2>/dev/null || echo "$n"); keys="$keys $k"
+        fi
+    done
+    for k in $keys; do in_list 0 "${sibs[$k]}" && core0=$k; done
+    # sets $why and fails when the core cannot be chosen
+    core_ok() {
+        if [ "$1" = "$core0" ]; then why="é o núcleo 0"; return 1; fi
+        for t in ${sibs[$1]}; do in_list "$t" "$online" || { why="a CPU $t desse núcleo está desligada"; return 1; }; done
+        return 0
+    }
+    if [ -n "$cores" ]; then
+        cand=$(for k in $keys; do
+            core_ok "$k" || continue
+            if [ -n "$fast" ] && ! in_list "$k" "$fast"; then continue; fi
+            echo "${core_id[$k]} $k"
+        done | sort -k1,1n -k2,2n | awk '{print $2}')
+        # shellcheck disable=SC2086
+        total=$(echo $cand | wc -w | tr -d ' ')
+        [ "$cores" -le "$total" ] || die "--cores $cores: só há $total núcleos elegíveis${fast:+ (núcleos P)}"
+        # shellcheck disable=SC2086
+        chosen=$(echo $cand | tr ' ' '\n' | tail -n "$cores" | tr '\n' ' ')
+    else
+        for n in $(expand "$cpus"); do
+            in_list "$n" "$present" || die "--cpus: a CPU $n não existe"
+            in_list "$n" "$online" || die "--cpus: a CPU $n está desligada"
+            k=""; for kk in $keys; do in_list "$n" "${sibs[$kk]}" && k=$kk; done
+            core_ok "$k" || die "--cpus: CPU $n: $why"
+            in_list "$k" "$chosen" && die "--cpus: CPU $n: duas CPUs do mesmo núcleo (${sibs[$k]})"
+            if [ -n "$fast" ] && ! in_list "$n" "$fast"; then echo "lock: AVISO: a CPU $n é de um núcleo E (mais lento)" >&2; fi
+            chosen="$chosen $k"
+        done
+    fi
+    M="" S=""
+    if [ -n "$cpus" ]; then M=$(expand "$cpus"); else for k in $chosen; do M="$M $k"; done; fi
+    for k in $chosen; do
+        for t in ${sibs[$k]}; do
+            in_list "$t" "$M" && continue
+            if [ "$sibling" = off ]; then S="$S $t"; else M="$M $t"; fi
+        done
+    done
+    R=""; for n in $online; do in_list "$n" "$M $S" || R="$R $n"; done
+    # shellcheck disable=SC2086
+    nr=$(echo $R | wc -w | tr -d ' ')
+    [ "$nr" -ge "$TUNE_MIN_REST" ] || die "sobrariam só $nr CPUs para o resto do sistema (mínimo $TUNE_MIN_REST); peça menos núcleos"
+    in_list 0 "$R" || die "a CPU 0 tem de ficar no resto do sistema"
+    ALLCPUS=$online
+    M=$(compress "$M"); S=$(compress "$S"); R=$(compress "$R")
+    NUCLEOS=""
+    for k in $chosen; do NUCLEOS="$NUCLEOS$(compress "${sibs[$k]}") "; done
+    NUCLEOS=${NUCLEOS% }
+}
+
+# ---------------------------------------------------------------- tune: state file (write-ahead, key=value)
+
+st() { printf '%s=%s\n' "$1" "$2" >> "$TUNE_STATE"; }
+sget() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { v = substr($0, length(k) + 2) } END { print v }' "$TUNE_STATE" 2>/dev/null; }
+sget_all() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { print substr($0, length(k) + 2) }' "$TUNE_STATE" 2>/dev/null; }
+# writes a value to a /sys file and reads it back: the kernel may accept and adjust it
+wsys() { { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1; [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+fail_step() { STEP_ERR="$*"; return 1; }
+
+tune_summary() {
+    local m r d
+    m=$(sget cpus_medicao); r=$(sget cpus_resto); d=$(sget cpus_desligadas)
+    if [ "$(sget passo)" = completo ]; then
+        echo "Preparo (tune) aplicado em $(sget aplicado_em): CPUs de medição $m${d:+ (desligadas: $d)}; resto do sistema em $r."
+        echo "Rode com: taskset -c \"\$(lock tune cpus)\" <programa>   (conferir: lock tune status)"
+    else
+        echo "Preparo (tune) INCOMPLETO; um administrador deve rodar: sudo lock tune restore"
+    fi
+}
+
+# ---------------------------------------------------------------- tune: argument validation
+
+tune_parse() {
+    O_CORES="" O_CPUS="" O_SIBLING=off O_CONFINE=on O_TURBO=off O_GOV=performance O_TIMERS=stop O_SWAP=off O_MEM=none O_KEEP=""
+    local seen=" " opt val
+    while [ $# -gt 0 ]; do
+        case "$1" in --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
+        opt=$1
+        [ $# -ge 2 ] || die "$opt precisa de um valor (veja: lock help)"
+        val=$2; shift 2
+        case "$seen" in *" $opt "*) [ "$opt" = --keep-timer ] || die "$opt repetido" ;; esac
+        seen="$seen$opt "
+        case "$opt" in
+            --cores) [[ "$val" =~ ^[1-9][0-9]?$ ]] || die "--cores: um número de 1 a 99"; O_CORES=$val ;;
+            --cpus) [[ "$val" =~ ^[0-9]{1,4}(,[0-9]{1,4}){0,63}$ ]] || die "--cpus: uma lista como 5 ou 3,4"; O_CPUS=$val ;;
+            --sibling) case "$val" in off|on) O_SIBLING=$val ;; *) die "--sibling: off ou on" ;; esac ;;
+            --confine) case "$val" in off|on) O_CONFINE=$val ;; *) die "--confine: on ou off" ;; esac ;;
+            --turbo) case "$val" in off|keep) O_TURBO=$val ;; *) die "--turbo: off ou keep" ;; esac ;;
+            --governor) case "$val" in performance|keep) O_GOV=$val ;; *) die "--governor: performance ou keep" ;; esac ;;
+            --timers) case "$val" in stop|keep) O_TIMERS=$val ;; *) die "--timers: stop ou keep" ;; esac ;;
+            --swap) case "$val" in off|on) O_SWAP=$val ;; *) die "--swap: off ou on" ;; esac ;;
+            --mem)
+                if [ "$val" != none ] && ! [[ "$val" =~ ^[1-9][0-9]{0,6}[MG]$ ]]; then die "--mem: um tamanho como 28G ou 28000M, ou none"; fi
+                O_MEM=$val ;;
+            --keep-timer)
+                [[ "$val" =~ ^[A-Za-z0-9@_.:-]{1,128}\.timer$ ]] || die "--keep-timer: o nome de um timer ativo (ex.: sysstat-collect.timer)"
+                in_list "$val" "$O_KEEP" || O_KEEP="${O_KEEP:+$O_KEEP }$val" ;;
+            *) die "opção desconhecida: $opt (veja: lock help)" ;;
+        esac
+    done
+    if [ -n "$O_CORES" ] && [ -n "$O_CPUS" ]; then die "use --cores ou --cpus, não os dois"; fi
+    if [ -z "$O_CORES" ] && [ -z "$O_CPUS" ]; then O_CORES=1; fi
+    local sel
+    if [ -n "$O_CPUS" ]; then sel="--cpus $O_CPUS"; else sel="--cores $O_CORES"; fi
+    OPCOES="$sel --sibling $O_SIBLING --confine $O_CONFINE --turbo $O_TURBO --governor $O_GOV --timers $O_TIMERS --swap $O_SWAP --mem $O_MEM"
+    for val in $(printf '%s\n' "$O_KEEP" | sort -u); do OPCOES="$OPCOES --keep-timer $val"; done
+}
+
+# "28G" or "28000M" -> MiB
+to_mib() { case "$1" in *G) echo $(( ${1%G} * 1024 )) ;; *M) echo "${1%M}" ;; esac; }
+
+# unit names from a "systemctl list-units" listing (a problem marker may come before the name)
+unit_names() { awk '{ if ($1 == "●" || $1 == "*") print $2; else print $1 }'; }
+
+active_timers() { systemctl list-units --type=timer --state=active --plain --no-legend 2>/dev/null | unit_names; }
+
+# the dpkg lock is an fcntl lock that flock cannot see, hence the process list
+apt_busy() {
+    systemctl is-active -q apt-daily.service apt-daily-upgrade.service 2>/dev/null && return 0
+    pgrep -x 'apt|apt-get|aptitude|dpkg|unattended-upgr' >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- tune: the steps of apply (each also reapplies)
+
+step_timers() {
+    local t svc busy=""
+    if [ "$REAPPLY" = 1 ]; then
+        for t in $(sget_all timer_parado); do
+            if systemctl is-active -q "$t" 2>/dev/null; then systemctl stop "$t" || fail_step "não consegui parar $t" || return 1; fi
+        done
+        for svc in $(sget_all servico_parado); do
+            if systemctl is-active -q "$svc" 2>/dev/null; then systemctl stop "$svc" || fail_step "não consegui parar $svc" || return 1; fi
+        done
+        return 0
+    fi
+    st timers_mantidos "lock-stop.timer lock-warn.timer $TUNE_KEEP_TIMERS${O_KEEP:+ $O_KEEP}"
+    for t in $(active_timers); do
+        case " lock-stop.timer lock-warn.timer $TUNE_KEEP_TIMERS $O_KEEP " in *" $t "*) continue ;; esac
+        [[ "$t" =~ ^[A-Za-z0-9@_.:-]{1,128}\.timer$ ]] || continue
+        st timer_parado "$t"
+        systemctl stop "$t" || fail_step "não consegui parar $t" || return 1
+        systemctl is-active -q "${t%.timer}.service" 2>/dev/null && busy="$busy ${t%.timer}.service"
+    done
+    if systemctl is-active -q unattended-upgrades.service 2>/dev/null; then
+        st servico_parado unattended-upgrades.service
+        systemctl stop unattended-upgrades.service || fail_step "não consegui parar unattended-upgrades.service" || return 1
+    fi
+    [ -z "$busy" ] || echo "lock: AVISO: ainda rodando (terminam sozinhos):$busy" >&2
+    return 0
+}
+
+# records the governor, EPP and frequency limits of every CPU before anything touches them
+tune_snapshot() {
+    local n d g="" e="" f=""
+    for n in $ALLCPUS; do
+        d=$CPUDIR/cpu$n/cpufreq; [ -d "$d" ] || continue
+        g="$g$n:$(cat "$d/scaling_governor" 2>/dev/null) "
+        [ -r "$d/energy_performance_preference" ] && e="$e$n:$(cat "$d/energy_performance_preference") "
+        f="$f$n:$(cat "$d/scaling_min_freq" 2>/dev/null)-$(cat "$d/scaling_max_freq" 2>/dev/null) "
+    done
+    st governor_antes "${g% }"; st epp_antes "${e% }"; st freq_antes "${f% }"
+}
+
+step_turbo() {
+    local ctl off
+    if [ "$REAPPLY" = 1 ]; then
+        ctl=$(sget turbo_controle); [ "$ctl" != indisponivel ] || return 0
+        wsys "$ctl" "$(sget turbo)" || fail_step "não consegui reescrever $ctl" || return 1
+        return 0
+    fi
+    if [ -e "$CPUDIR/intel_pstate/no_turbo" ]; then ctl=$CPUDIR/intel_pstate/no_turbo; off=1
+    elif [ -e "$CPUDIR/cpufreq/boost" ]; then ctl=$CPUDIR/cpufreq/boost; off=0
+    else
+        st turbo_controle indisponivel
+        echo "lock: AVISO: esta máquina não tem controle de turbo (no_turbo/boost); o turbo fica como está" >&2
+        return 0
+    fi
+    st turbo_controle "$ctl"; st turbo_antes "$(cat "$ctl")"; st turbo "$off"
+    wsys "$ctl" "$off" || fail_step "não consegui desligar o turbo em $ctl" || return 1
+}
+
+step_governor() {
+    local n d
+    if [ "$REAPPLY" = 0 ] && [ ! -d "$CPUDIR/cpu0/cpufreq" ]; then
+        st governor_indisponivel 1
+        echo "lock: AVISO: sem cpufreq nesta máquina; o governor fica como está" >&2
+        return 0
+    fi
+    [ "$(sget governor_indisponivel)" != 1 ] || return 0
+    for n in $ALLCPUS; do
+        d=$CPUDIR/cpu$n/cpufreq; [ -d "$d" ] || continue
+        wsys "$d/scaling_governor" performance || fail_step "não consegui pôr a CPU $n em performance" || return 1
+    done
+    [ "$REAPPLY" = 1 ] || st governor performance
+}
+
+step_confine() {
+    local u row wq
+    if [ "$REAPPLY" = 1 ]; then
+        for row in $(sget_all confinar); do
+            u=${row%%|*}; systemctl set-property --runtime "$u" "AllowedCPUs=$R" || fail_step "não consegui confinar $u" || return 1
+        done
+        return 0
+    fi
+    local units="init.scope system.slice" top
+    top=$(systemctl list-units --type=slice,scope --plain --no-legend --all 2>/dev/null | unit_names \
+        | grep -E '^[a-z0-9]+\.slice$' | grep -vx -e user.slice -e system.slice)
+    for u in $top; do units="$units $u"; done
+    for u in $(systemctl list-units --type=slice --plain --no-legend 2>/dev/null | unit_names | grep -E '^user-[0-9]+\.slice$'); do
+        [ "$u" = "user-$OWNER_UID.slice" ] || units="$units $u"
+    done
+    # drop-ins first: slices created later (a new login) are confined at birth; the owner's is exempt
+    local d1=$ROOT/run/systemd/system/user-.slice.d d2=$ROOT/run/systemd/system/user-$OWNER_UID.slice.d
+    st dropin_criado "$d1/40-lock-tune.conf"; st dropin_criado "$d2/40-lock-tune.conf"
+    mkdir -p "$d1" "$d2" || fail_step "não consegui criar os drop-ins do systemd" || return 1
+    printf '# written by lock tune apply; removed by lock tune restore\n[Slice]\nAllowedCPUs=%s\n' "$R" > "$d1/40-lock-tune.conf"
+    printf '# written by lock tune apply; removed by lock tune restore (the owner is not confined)\n[Slice]\nAllowedCPUs=\n' > "$d2/40-lock-tune.conf"
+    for u in $units; do
+        [[ "$u" =~ ^[A-Za-z0-9@_.:-]+\.(slice|scope)$ ]] || continue
+        st confinar "$u|$(systemctl show -p AllowedCPUs --value "$u" 2>/dev/null)|$([ -e "$ROOT/run/systemd/system.control/$u.d/50-AllowedCPUs.conf" ] && echo 1 || echo 0)"
+    done
+    systemctl daemon-reload || fail_step "systemctl daemon-reload falhou" || return 1
+    for row in $(sget_all confinar); do
+        u=${row%%|*}; systemctl set-property --runtime "$u" "AllowedCPUs=$R" || fail_step "não consegui confinar $u" || return 1
+    done
+    st confinado "$units"
+}
+
+step_workqueue() {
+    local wq=$SYS/devices/virtual/workqueue/cpumask want
+    [ -e "$wq" ] || return 0
+    want=$(mask_of "$R")
+    if [ "$REAPPLY" = 0 ]; then st workqueue_antes "$(cat "$wq")"; st workqueue "$want"; else want=$(sget workqueue); fi
+    { printf '%s\n' "$want" > "$wq"; } 2>/dev/null && [ "$(hexnorm "$(cat "$wq")")" = "$(hexnorm "$want")" ] \
+        || fail_step "não consegui restringir as workqueues do kernel a $R" || return 1
+}
+
+step_siblings() {
+    local n f
+    if [ "$REAPPLY" = 1 ]; then
+        for n in $(sget_all desligada); do
+            f=$CPUDIR/cpu$n/online
+            [ "$(cat "$f" 2>/dev/null)" = 0 ] || wsys "$f" 0 || fail_step "não consegui desligar a CPU $n" || return 1
+        done
+        return 0
+    fi
+    for n in $(expand "$S"); do
+        f=$CPUDIR/cpu$n/online
+        [ -e "$f" ] || fail_step "a CPU $n não pode ser desligada (sem $f)" || return 1
+        st desligada "$n"
+        wsys "$f" 0 || fail_step "não consegui desligar a CPU $n" || return 1
+    done
+}
+
+step_memory() {
+    local unit=user-$OWNER_UID.slice props="" d row c
+    if [ "$REAPPLY" = 1 ]; then
+        [ -n "$(sget memoria)" ] || return 0
+        # shellcheck disable=SC2046
+        systemctl set-property --runtime "$unit" $(sget memoria) || fail_step "não consegui reaplicar o limite de memória" || return 1
+        return 0
+    fi
+    [ "$O_SWAP" = off ] && props="MemorySwapMax=0"
+    [ "$O_MEM" = none ] || props="MemoryMax=$O_MEM${props:+ $props}"
+    [ -n "$props" ] || return 0
+    st memoria_antes "MemoryMax=$(systemctl show -p MemoryMax --value "$unit" 2>/dev/null) MemorySwapMax=$(systemctl show -p MemorySwapMax --value "$unit" 2>/dev/null)"
+    c=""; for row in MemoryMax MemorySwapMax; do c="$c$row:$([ -e "$ROOT/run/systemd/system.control/$unit.d/50-$row.conf" ] && echo 1 || echo 0) "; done
+    st memoria_arquivos_antes "${c% }"
+    d=$ROOT/run/systemd/system/$unit.d
+    st dropin_criado "$d/41-lock-tune-mem.conf"
+    mkdir -p "$d" || fail_step "não consegui criar $d" || return 1
+    { echo "# written by lock tune apply; removed by lock tune restore"; echo "[Slice]"; for row in $props; do echo "$row"; done; } > "$d/41-lock-tune-mem.conf"
+    st memoria "$props"
+    systemctl daemon-reload || fail_step "systemctl daemon-reload falhou" || return 1
+    # shellcheck disable=SC2086
+    systemctl set-property --runtime "$unit" $props || fail_step "não consegui limitar a memória de $unit" || return 1
+}
+
+# ---------------------------------------------------------------- tune: undo (restore, rollback, stop)
+
+# Undoes everything the state file records, in the reverse order of apply. Every item is tried even if another
+# fails; the return code is the number of failures. Idempotent: writing an old value twice is harmless.
+tune_undo() {
+    local fails=0 n u row p v f ctl want have d c
+    trap '' HUP INT TERM
+    # memory
+    u=user-$(sget dono_uid).slice
+    if [ -n "$(sget memoria_antes)" ]; then
+        # shellcheck disable=SC2046
+        systemctl set-property --runtime "$u" $(sget memoria_antes) 2>/dev/null \
+            || { echo "lock: AVISO: não consegui restaurar a memória de $u" >&2; fails=$((fails + 1)); }
+        for row in $(sget memoria_arquivos_antes); do
+            [ "${row#*:}" = 1 ] || { rm -f "$ROOT/run/systemd/system.control/$u.d/50-${row%%:*}.conf"; rmdir "$ROOT/run/systemd/system.control/$u.d" 2>/dev/null; }
+        done
+    fi
+    # workqueues
+    v=$(sget workqueue_antes)
+    f=$SYS/devices/virtual/workqueue/cpumask
+    if [ -n "$v" ] && [ "$(hexnorm "$(cat "$f" 2>/dev/null)")" != "$(hexnorm "$v")" ]; then
+        { printf '%s\n' "$v" > "$f"; } 2>/dev/null \
+            || { echo "lock: AVISO: não consegui restaurar a máscara das workqueues" >&2; fails=$((fails + 1)); }
+    fi
+    # CPUs switched off (before the governors: a CPU that comes back needs its governor restored too)
+    for n in $(sget_all desligada); do
+        f=$CPUDIR/cpu$n/online
+        [ "$(cat "$f" 2>/dev/null)" = 1 ] || wsys "$f" 1 || { echo "lock: AVISO: não consegui religar a CPU $n" >&2; fails=$((fails + 1)); }
+    done
+    # confinement
+    for row in $(sget_all confinar); do
+        u=${row%%|*}; v=${row#*|}; p=${v%%|*}; f=${v#*|}
+        systemctl set-property --runtime "$u" "AllowedCPUs=$p" 2>/dev/null \
+            || { echo "lock: AVISO: não consegui restaurar AllowedCPUs de $u" >&2; fails=$((fails + 1)); }
+        [ "$f" = 1 ] || { rm -f "$ROOT/run/systemd/system.control/$u.d/50-AllowedCPUs.conf"; rmdir "$ROOT/run/systemd/system.control/$u.d" 2>/dev/null; }
+    done
+    c=0
+    for f in $(sget_all dropin_criado); do
+        rm -f "$f"; rmdir "$(dirname "$f")" 2>/dev/null; c=1
+    done
+    if [ "$c" = 1 ] || [ -n "$(sget confinar)" ]; then
+        systemctl daemon-reload 2>/dev/null || { echo "lock: AVISO: systemctl daemon-reload falhou" >&2; fails=$((fails + 1)); }
+    fi
+    # governors, then EPP (it only accepts writes outside performance), then the frequency limits
+    for p in $(sget governor_antes); do
+        n=${p%%:*}; d=$CPUDIR/cpu$n/cpufreq; [ -d "$d" ] || continue
+        [ "$(cat "$d/scaling_governor" 2>/dev/null)" = "${p#*:}" ] \
+            || wsys "$d/scaling_governor" "${p#*:}" || { echo "lock: AVISO: não consegui restaurar o governor da CPU $n" >&2; fails=$((fails + 1)); }
+    done
+    for p in $(sget epp_antes); do
+        n=${p%%:*}; f=$CPUDIR/cpu$n/cpufreq/energy_performance_preference; [ -e "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null)" = "${p#*:}" ] || wsys "$f" "${p#*:}" || { echo "lock: AVISO: não consegui restaurar o EPP da CPU $n" >&2; fails=$((fails + 1)); }
+    done
+    # turbo, then check the frequency limits (the driver may have changed scaling_max_freq with it)
+    ctl=$(sget turbo_controle)
+    if [ -n "$ctl" ] && [ "$ctl" != indisponivel ]; then
+        [ "$(cat "$ctl" 2>/dev/null)" = "$(sget turbo_antes)" ] \
+            || wsys "$ctl" "$(sget turbo_antes)" || { echo "lock: AVISO: não consegui restaurar o turbo em $ctl" >&2; fails=$((fails + 1)); }
+    fi
+    for p in $(sget freq_antes); do
+        n=${p%%:*}; v=${p#*:}; d=$CPUDIR/cpu$n/cpufreq; [ -d "$d" ] || continue
+        want=${v%-*}; have=$(cat "$d/scaling_min_freq" 2>/dev/null)
+        if [ "$have" != "$want" ]; then
+            wsys "$d/scaling_min_freq" "$want" || { echo "lock: AVISO: não consegui restaurar scaling_min_freq da CPU $n" >&2; fails=$((fails + 1)); }
+        fi
+        want=${v#*-}; have=$(cat "$d/scaling_max_freq" 2>/dev/null)
+        if [ "$have" != "$want" ]; then
+            wsys "$d/scaling_max_freq" "$want" || { echo "lock: AVISO: não consegui restaurar scaling_max_freq da CPU $n" >&2; fails=$((fails + 1)); }
+        fi
+    done
+    # timers and services (the ones that missed their time run right away)
+    for u in $(sget_all servico_parado) $(sget_all timer_parado); do
+        systemctl start "$u" 2>/dev/null || { echo "lock: AVISO: não consegui religar $u" >&2; fails=$((fails + 1)); }
+    done
+    [ "$fails" -eq 0 ]
+}
+
+# ---------------------------------------------------------------- tune: apply, restore, status, cpus
+
+tune_apply() {
+    need_root tune apply "$@"
+    tune_parse "$@"
+    serialize
+    [ -r "$STATE" ] || die "não há reserva ativa; o tune só vale durante uma reserva (sudo lock start --until \"AAAA-MM-DD HH:MM\")"
+    local owner end name now
+    IFS='|' read -r owner end name < "$STATE"
+    owner_or_admin "$owner" "$name" "preparar a máquina"
+    REAPPLY=0
+    if [ -e "$TUNE_STATE" ]; then
+        [ "$(sget passo)" = completo ] || die "há um preparo incompleto de antes; rode: sudo lock tune restore"
+        [ "$(sget dono)" = "$owner" ] || die "o preparo aplicado é de outra reserva; rode: sudo lock tune restore"
+        [ "$(sget opcoes)" = "$OPCOES" ] \
+            || die "já há um preparo aplicado com outras opções ($(sget opcoes)); rode sudo lock tune restore antes"
+        REAPPLY=1
+    fi
+    if apt_busy; then die "o apt ou o dpkg está rodando; parar os timers agora poderia deixar o dpkg quebrado. Tente de novo depois."; fi
+    OWNER_UID=$(getent passwd "$owner" | cut -d: -f3)
+    [[ "$OWNER_UID" =~ ^[0-9]+$ ]] || die "não achei o uid de $owner"
+
+    # 1. every check, before any effect
+    local t k kb max
+    if [ "$REAPPLY" = 1 ]; then
+        M=$(sget cpus_medicao); S=$(sget cpus_desligadas); R=$(sget cpus_resto)
+        ALLCPUS="$(expand "$M") $(expand "$S") $(expand "$R")"
+    else
+        tune_choose "$O_CORES" "$O_CPUS" "$O_SIBLING"
+        for k in $O_KEEP; do
+            in_list "$k" "$(active_timers | tr '\n' ' ')" || die "--keep-timer $k: não é um timer ativo (confira: systemctl list-timers)"
+        done
+        if [ "$O_MEM" != none ]; then
+            kb=$(awk '/^MemTotal:/ {print $2}' "$PROC/meminfo" 2>/dev/null)
+            [[ "$kb" =~ ^[0-9]+$ ]] || die "não consegui ler a memória total em $PROC/meminfo"
+            max=$((kb / 1024 - $(to_mib "$TUNE_MEM_RESERVE")))
+            [ "$(to_mib "$O_MEM")" -le "$max" ] \
+                || die "--mem $O_MEM passa do teto desta máquina (${max}M: a memória total menos $TUNE_MEM_RESERVE para o sistema)"
+        fi
+    fi
+
+    # 2. warnings (they never refuse)
+    if [ "$REAPPLY" = 0 ]; then
+        local cpu
+        cpu=$(cpu_others "$owner")
+        if [ "${cpu%% *}" -ge "$CPU_LIMIT" ]; then
+            echo "lock: AVISO: outros usuários estão usando CPU agora (${cpu%% *}% de um núcleo: ${cpu#* }); vão para as CPUs $R." >&2
+        fi
+        tune_affinity_warn
+    fi
+
+    # 3. state (write-ahead) and steps; any failure or signal undoes what was done
+    umask 022
+    local before=""
+    if [ "$REAPPLY" = 1 ]; then before=$(tune_check | wc -l | tr -d ' ')
+    else
+        {
+            echo "# lock tune: preparo aplicado e estado anterior; apagado pelo restore (em /run: some no reboot)"
+            echo "versao=1"
+        } > "$TUNE_STATE"
+        st maquina "$(hostname)"
+        st cpu_modelo "$(awk -F': *' '/^model name/ {print $2; exit}' "$PROC/cpuinfo" 2>/dev/null)"
+        st kernel "$(uname -r)"
+        st aplicado_em "$($DATE '+%F %T %z')"
+        st aplicado_por "${SUDO_USER:-root}"
+        st dono "$owner"; st dono_uid "$OWNER_UID"
+        st opcoes "$OPCOES"
+        st cpus_medicao "$M"; st cpus_desligadas "$S"; st cpus_resto "$R"
+        [ -r "$CPUDIR/intel_pstate/max_perf_pct" ] && st max_perf_pct "$(cat "$CPUDIR/intel_pstate/max_perf_pct")"
+        if [ "$O_TURBO" = off ] || [ "$O_GOV" = performance ]; then tune_snapshot; fi
+    fi
+    trap 'tune_abort' HUP INT TERM
+    local step
+    for step in timers turbo governor confine siblings workqueue memory; do
+        case "$step" in
+            timers) [ "$O_TIMERS" = stop ] || continue ;;
+            turbo) [ "$O_TURBO" = off ] || continue ;;
+            governor) [ "$O_GOV" = performance ] || continue ;;
+            confine|workqueue) [ "$O_CONFINE" = on ] || continue ;;
+            siblings) [ "$O_SIBLING" = off ] && [ -n "$S" ] || continue ;;
+            memory) { [ "$O_SWAP" = off ] || [ "$O_MEM" != none ]; } || continue ;;
+        esac
+        STEP_ERR=""
+        "step_$step" || tune_apply_failed "$step"
+    done
+    [ "$REAPPLY" = 1 ] || st passo completo
+    trap - HUP INT TERM
+
+    # 4. notice
+    now=$($DATE '+%F %T')
+    log_event "tune apply" "dono=$owner reaplicado=$REAPPLY opcoes=[$OPCOES] cpus_medicao=$M cpus_desligadas=$S cpus_resto=$R $(grep -E '^(turbo_antes|workqueue_antes|timer_parado)=' "$TUNE_STATE" | tr '\n' ' ')"
+    if [ "$REAPPLY" = 1 ]; then
+        echo "Preparo já aplicado com as mesmas opções: conferido ($before itens diferentes reaplicados, $now)."
+    else
+        wall "$name preparou $(hostname) para medir tempo; processos de outros usuários ficam nas CPUs $R até o fim da reserva." 2>/dev/null
+        echo "Preparo aplicado em $(hostname) para $name ($owner):"
+        echo "  CPUs de medição: $M${S:+ (CPUs irmãs desligadas: $S)}"
+        echo "  CPUs do resto (sistema e outros usuários): $R"
+        echo "  opções: $OPCOES"
+        echo "Rode o experimento com: taskset -c \"\$(lock tune cpus)\" <programa>   (confira com: lock tune status)"
+    fi
+    return 0
+}
+
+tune_apply_failed() {
+    trap '' HUP INT TERM
+    echo "lock: falhou o passo '$1': ${STEP_ERR:-erro desconhecido}" >&2
+    if [ "$REAPPLY" = 1 ]; then
+        die "não consegui reaplicar; o preparo anterior continua anotado. Confira com lock tune status e, se preciso, rode sudo lock tune restore."
+    fi
+    if tune_undo; then
+        rm -f "$TUNE_STATE"; log_event "tune apply" "FALHOU no passo $1; desfeito"
+        die "nada ficou aplicado."
+    fi
+    log_event "tune apply" "FALHOU no passo $1; o desfazer também falhou, estado mantido"
+    die "o desfazer também falhou; um administrador deve rodar: sudo lock tune restore"
+}
+
+tune_abort() {
+    trap '' HUP INT TERM
+    echo "lock: interrompido; desfazendo o que já foi aplicado" >&2
+    if [ "$REAPPLY" = 0 ] && tune_undo; then rm -f "$TUNE_STATE"; fi
+    exit 1
+}
+
+# others' processes whose CPUs are all among the ones taken away from them: the kernel overrides their affinity
+tune_affinity_warn() {
+    local f pid uid list n all both="$M $S" out="" c=0
+    while read -r f uid list; do
+        pid=${f#"$PROC"/}; pid=${pid%/status}
+        [ "$uid" -ge 1000 ] 2>/dev/null && [ "$uid" != "$OWNER_UID" ] || continue
+        all=1; for n in $(expand "$list"); do in_list "$n" "$(expand "$both")" || all=0; done
+        [ "$all" = 1 ] || continue
+        c=$((c + 1)); [ "$c" -gt 5 ] || out="$out $(ps -o user= -p "$pid" 2>/dev/null)(pid $pid)"
+    done < <(awk '/^Uid:/ {u = $2} /^Cpus_allowed_list:/ {print FILENAME, u, $2}' "$PROC"/[0-9]*/status 2>/dev/null)
+    [ "$c" -eq 0 ] || echo "lock: AVISO: $c processos de outros estão fixados só em CPUs de medição ou desligadas (o kernel muda a afinidade deles):$out" >&2
+}
+
+tune_restore() {
+    need_root tune restore
+    [ $# -eq 0 ] || die "uso: sudo lock tune restore"
+    serialize
+    [ -e "$TUNE_STATE" ] || { echo "Nenhum preparo aplicado (nada a desfazer)."; return 0; }
+    local dono; dono=$(sget dono)
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "$dono" ] && ! is_admin "$SUDO_USER"; then
+        die "o preparo é de $dono; só quem reservou ou um administrador ($ADMINS) pode desfazê-lo."
+    fi
+    if tune_undo; then
+        rm -f "$TUNE_STATE"
+        log_event "tune restore" "dono=$dono ok"
+        echo "Preparo desfeito: tudo voltou ao valor anterior."
+    else
+        log_event "tune restore" "dono=$dono FALHOU em algum item; estado mantido"
+        die "alguns itens não voltaram (veja os avisos acima); o estado foi mantido. Rode de novo: sudo lock tune restore"
+    fi
+}
+
+# prints one "divergencia=..." line per item that no longer matches the state; the return code is how many
+tune_check() {
+    local p n u row f want got c=0 r
+    [ -r "$STATE" ] || { echo "divergencia=sem_reserva"; c=$((c + 1)); }
+    [ "$(sget passo)" = completo ] || { echo "divergencia=preparo_incompleto"; c=$((c + 1)); }
+    if [ -n "$(sget governor)" ]; then
+        for n in $(expand "$(sget cpus_medicao),$(sget cpus_resto)"); do
+            got=$(cat "$CPUDIR/cpu$n/cpufreq/scaling_governor" 2>/dev/null) || continue
+            [ "$got" = "$(sget governor)" ] || { echo "divergencia=governor:cpu$n:$got"; c=$((c + 1)); }
+        done
+    fi
+    f=$(sget turbo_controle)
+    if [ -n "$f" ] && [ "$f" != indisponivel ]; then
+        got=$(cat "$f" 2>/dev/null)
+        [ "$got" = "$(sget turbo)" ] || { echo "divergencia=turbo:$got"; c=$((c + 1)); }
+    fi
+    for n in $(sget_all desligada); do
+        got=$(cat "$CPUDIR/cpu$n/online" 2>/dev/null)
+        [ "$got" = 0 ] || { echo "divergencia=cpu_ligada:$n"; c=$((c + 1)); }
+    done
+    r=$(compress "$(expand "$(sget cpus_resto)")")
+    for row in $(sget_all confinar); do
+        u=${row%%|*}
+        case "$u" in user-*.slice) p=$CGROUP/user.slice/$u ;; *) p=$CGROUP/$u ;; esac
+        [ -r "$p/cpuset.cpus.effective" ] || continue
+        got=$(compress "$(expand "$(cat "$p/cpuset.cpus.effective")")")
+        [ "$got" = "$r" ] || { echo "divergencia=cpuset:$u:$got"; c=$((c + 1)); }
+    done
+    for u in $(sget_all timer_parado); do
+        ! systemctl is-active -q "$u" 2>/dev/null || { echo "divergencia=timer_ativo:$u"; c=$((c + 1)); }
+    done
+    f=$CPUDIR/intel_pstate/max_perf_pct
+    if [ -n "$(sget max_perf_pct)" ] && [ -r "$f" ] && [ "$(cat "$f")" != "$(sget max_perf_pct)" ]; then
+        echo "divergencia=max_perf_pct:$(cat "$f")"; c=$((c + 1))
+    fi
+    return "$c"
+}
+
+tune_status() {
+    local quiet=0 load=0 c=0 n h d out
+    while [ $# -gt 0 ]; do
+        case "$1" in -q) quiet=1 ;; --load) load=1 ;; *) die "uso: lock tune status [-q] [--load]" ;; esac
+        shift
+    done
+    if [ ! -r "$TUNE_STATE" ]; then
+        [ "$quiet" = 1 ] || echo "# nenhum preparo aplicado em $(hostname)"
+        return 1
+    fi
+    if [ "$quiet" = 1 ]; then tune_check >/dev/null; return $(( $? > 0 )); fi
+    cat "$TUNE_STATE"
+    out=$(tune_check); c=$?
+    if [ "$c" -eq 0 ]; then echo "# conferido em $($DATE '+%F %T %z'): ok"
+    else echo "# conferido em $($DATE '+%F %T %z'): $c divergencia(s)"; echo "$out"; fi
+    # readings of the moment, to be kept with the results
+    echo "leitura_em=$($DATE '+%F %T %z')"
+    out=""; for n in $(expand "$(sget cpus_medicao)"); do
+        [ -r "$CPUDIR/cpu$n/cpufreq/scaling_cur_freq" ] && out="$out$n:$(( $(cat "$CPUDIR/cpu$n/cpufreq/scaling_cur_freq") / 1000 )) "
+    done
+    [ -z "$out" ] || echo "freq_mhz=${out% }"
+    for h in "$SYS"/class/hwmon/hwmon*; do
+        [ "$(cat "$h/name" 2>/dev/null)" = coretemp ] || continue
+        echo "temp_pacote_c=$(( $(cat "$h/temp1_input") / 1000 ))"; break
+    done
+    n=$(expand "$(sget cpus_medicao)"); read -r n _ <<< "$n"
+    [ -r "$CPUDIR/cpu$n/thermal_throttle/package_throttle_count" ] && echo "throttle_pacote=$(cat "$CPUDIR/cpu$n/thermal_throttle/package_throttle_count")"
+    out=""; for n in $(expand "$(sget cpus_medicao)"); do
+        [ -r "$CPUDIR/cpu$n/thermal_throttle/core_throttle_count" ] && out="$out$n:$(cat "$CPUDIR/cpu$n/thermal_throttle/core_throttle_count") "
+    done
+    [ -z "$out" ] || echo "throttle_nucleo=${out% }"
+    if [ "$load" = 1 ]; then
+        d=$(cpu_others "$(sget dono)")
+        echo "cpu_outros=${d%% *}"
+        [ "$d" = "${d#* }" ] || echo "cpu_outros_por_usuario=$(echo "${d#* }" | tr -d % | tr '=' ':')"
+    fi
+    return $(( c > 0 ))
+}
+
+tune_cpus() {
+    local key=cpus_medicao
+    case "${1:-}" in "") ;; --rest) key=cpus_resto ;; *) die "uso: lock tune cpus [--rest]" ;; esac
+    [ $# -le 1 ] || die "uso: lock tune cpus [--rest]"
+    if [ "$(sget passo)" != completo ]; then echo "lock: nenhum preparo aplicado (rode: sudo lock tune apply)" >&2; return 1; fi
+    sget "$key"
+}
+
+cmd_tune() {
+    local sub=${1:-}
+    [ $# -eq 0 ] || shift
+    case "$sub" in
+        apply) tune_apply "$@" ;;
+        restore) tune_restore "$@" ;;
+        status) tune_status "$@" ;;
+        cpus) tune_cpus "$@" ;;
+        *) die "uso: sudo lock tune apply|restore  ou  lock tune status|cpus (veja: lock help)" ;;
+    esac
+}
+
+# the manual (lock help); the numbers come from /etc/lock.conf
+help_text() {
+    sed -e "s/@TZLABEL@/$TIMEZONE_LABEL/g" -e "s/@MAX_DAYS@/$MAX_DAYS/g" -e "s/@CPU_LIMIT@/$CPU_LIMIT/g" \
+        -e "s/@MIN_REST@/$TUNE_MIN_REST/g" -e "s/@MEM_RESERVE@/$TUNE_MEM_RESERVE/g" <<'LOCK_HELP'
+LOCK(1)                               Comandos do laboratório                               LOCK(1)
+
+NOME
+    lock - reserva exclusiva da máquina e preparo dela para quem mede tempo
+
+SINOPSE
+    sudo lock start --until "AAAA-MM-DD HH:MM"
+    sudo lock extend --until "AAAA-MM-DD HH:MM"
+    sudo lock stop
+    lock status
+    sudo lock tune apply [--cores <n> | --cpus <lista>] [--sibling off|on] [--confine on|off]
+                         [--turbo off|keep] [--governor performance|keep] [--timers stop|keep]
+                         [--keep-timer <timer>]... [--swap off|on] [--mem <tamanho>|none]
+    sudo lock tune restore
+    lock tune status [-q] [--load]
+    lock tune cpus [--rest]
+    lock help
+    lock --version
+
+DESCRIÇÃO
+    O lock tem dois níveis; o segundo é opcional.
+
+    A reserva (start, extend, stop): enquanto ela vale, o ssh só aceita logins novos dos
+    administradores e de quem reservou; os outros veem quem está medindo e até quando. Sessões já
+    abertas continuam. A reserva termina sozinha na hora marcada e em qualquer reboot.
+
+    O preparo (tune): com a reserva ativa, separa núcleos só para os processos de quem reservou,
+    desliga a irmã de hyperthreading (SMT) desses núcleos, confina o resto do sistema e os outros
+    usuários nos demais núcleos, desliga o turbo, põe o governor em performance, para os timers do
+    systemd e o unattended-upgrades e tira o swap dos processos de quem reservou. O que muda fica
+    registrado, com o valor anterior, e é desfeito pelo tune restore, pelo stop, pelo fim da
+    reserva e por qualquer reboot.
+
+    Datas e horas são sempre lidas e mostradas na @TZLABEL@, qualquer que seja o fuso da
+    máquina. Quem reserva é quem rodou o sudo, nunca um nome digitado. A agenda da máquina continua
+    valendo: marque nela "Nome (MEDE TEMPO)" no período da reserva.
+
+COMANDOS
+    start --until "AAAA-MM-DD HH:MM"
+        Reserva a máquina para você até a hora dada, no máximo @MAX_DAYS@ dias a partir de agora. Recusa,
+        dizendo por quê, se já houver reserva, se outros usuários estiverem usando CPU agora (@CPU_LIMIT@%
+        de um núcleo, somados, medidos por 2 s), tiverem processos na GPU ou contêineres Docker
+        rodando. Não mata nada. Sessões abertas e crontabs de outros só geram aviso.
+
+    extend --until "AAAA-MM-DD HH:MM"
+        Muda o fim da reserva ativa para mais tarde, sem interrompê-la: o preparo e as sessões
+        continuam como estão. O novo fim tem de ser depois do atual e no máximo @MAX_DAYS@ dias a partir
+        de agora; numa campanha mais longa, estenda de novo antes do fim. Só quem reservou ou um
+        administrador. Atualiza o aviso do ssh, a mensagem de login e o fim automático, e avisa
+        quem está conectado.
+
+    stop
+        Encerra a reserva: desfaz o preparo, se houver, libera os logins e cancela o fim
+        automático. Só quem reservou ou um administrador. Sem reserva, não faz nada.
+
+    status
+        Mostra a reserva ativa (de quem, até quando, quanto falta) e, se houver, um resumo do
+        preparo. Não precisa de sudo.
+
+    tune apply [opções]
+        Prepara a máquina (ver OPÇÕES DO TUNE). Exige reserva ativa; só quem reservou ou um
+        administrador, e o preparo vale sempre para quem reservou. Recusa se o apt ou o dpkg
+        estiver rodando. Se um passo falhar, desfaz os anteriores e nada fica aplicado. Rodar de
+        novo com as mesmas opções só reaplica o que tiver mudado desde então; com opções
+        diferentes, recusa (rode tune restore antes).
+
+    tune restore
+        Volta ao valor anterior tudo o que o tune apply mudou. Quem reservou ou um administrador.
+        Sem preparo aplicado, não faz nada.
+
+    tune status [-q] [--load]
+        Mostra o que foi aplicado e o estado anterior, confere se a máquina continua assim e lê
+        agora a frequência e os contadores de throttling das CPUs de medição e a temperatura do
+        processador. As linhas são "chave=valor" (comentários começam com #), para guardar junto
+        dos resultados. Sai com 0 se o preparo está aplicado e conferido; com 1 se não está
+        aplicado ou se algo mudou. -q: só o código de saída. --load: mede também, por 2 s, a CPU
+        usada por outros usuários. Não precisa de sudo.
+
+    tune cpus [--rest]
+        Escreve as CPUs de medição (com --rest, as do resto do sistema) no formato do taskset,
+        por exemplo 5 ou 0-4,6-10. Sai com 1 se não há preparo aplicado. Não precisa de sudo.
+
+    help, --version
+        Este texto; a versão.
+
+OPÇÕES DO TUNE
+    --cores <n>
+        Quantos núcleos físicos separar para a medição. Padrão: 1. O lock escolhe os núcleos de
+        número mais alto entre os mais rápidos (os núcleos P, nas máquinas com núcleos P e E),
+        nunca o núcleo 0; em cada um, a CPU de medição é a de número menor (numeração da coluna
+        CPU do lscpu -e). Pelo menos @MIN_REST@ CPUs ficam para o resto do sistema.
+    --cpus <lista>
+        Em vez de --cores: as CPUs de medição, separadas por vírgula (ex.: 5 ou 3,4), cada uma
+        num núcleo físico diferente e nenhuma no núcleo 0.
+    --sibling off|on
+        off (padrão): desliga a irmã SMT de cada CPU de medição (a outra CPU do mesmo núcleo).
+        on: a irmã fica ligada e entra nas CPUs de medição (para programas com várias threads).
+    --confine on|off
+        on (padrão): o systemd, os serviços e os processos de todos os outros usuários, inclusive
+        sessões já abertas e logins novos, ficam só nas CPUs do resto; os seus podem usar as do
+        resto e as de medição. Nada é parado nem morto. off: ninguém é confinado.
+    --turbo off|keep
+        off (padrão): desliga o turbo; nenhum núcleo passa da frequência base. keep: não mexe.
+    --governor performance|keep
+        performance (padrão): governor performance em todas as CPUs. keep: não mexe. Não há
+        powersave: em algumas máquinas ele prende a CPU na frequência mínima.
+    --timers stop|keep
+        stop (padrão): para todos os timers ativos do systemd (atualizações do apt, fstrim,
+        logrotate, man-db, anacron e outros) e o unattended-upgrades. O fim automático da reserva
+        nunca é parado. No restore, os que estavam ativos voltam, e os que perderam a hora rodam
+        logo em seguida (inclusive as atualizações de segurança). keep: não mexe.
+    --keep-timer <timer>
+        Não para este timer (nome exato de um timer ativo, ex.: sysstat-collect.timer). Pode
+        repetir.
+    --swap off|on
+        off (padrão): nenhum processo seu vai para o swap; se a memória acabar, o kernel mata o
+        seu maior processo, em vez de deixar o tempo medido inválido. on: não mexe.
+    --mem <tamanho>|none
+        Teto de memória para o conjunto dos seus processos, em G ou M (ex.: 28G). Padrão: none.
+        Pelo menos @MEM_RESERVE@ ficam para o sistema.
+
+COMO RODAR O EXPERIMENTO NAS CPUs DE MEDIÇÃO
+    O lock não roda o seu programa. Depois do tune apply, só processos seus podem usar as CPUs
+    de medição, mas um processo só fica nelas se você mandar, com o taskset (sem sudo):
+
+        taskset -c "$(lock tune cpus)" python3 programa.py
+
+    O que você rodar sem taskset pode cair em qualquer CPU, inclusive nas de medição. Fixe o
+    harness (o script que dispara as execuções) nas CPUs do resto: os filhos herdam essa
+    afinidade, e cada execução é fixada nas de medição com o taskset.
+
+        taskset -c "$(lock tune cpus --rest)" ./harness.sh
+
+    Em Python, os.sched_setaffinity faz o mesmo. Variáveis como OMP_NUM_THREADS ficam com o
+    experimento. Teto de memória só para uma execução (sem sudo):
+
+        systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 -- \
+            taskset -c "$(lock tune cpus)" python3 programa.py
+
+    No Docker sem root, o contêiner herda as suas CPUs; use o taskset dentro dele (a opção
+    --cpuset-cpus do docker não funciona no Docker sem root):
+
+        docker exec meu_conteiner taskset -c 5 python3 programa.py
+
+    Antes e depois de cada execução, lock tune status -q diz se a máquina continua preparada;
+    descarte as execuções em que não estiver (por exemplo, se a reserva acabou no meio).
+
+O QUE O lock NÃO COBRE
+    Sessões abertas antes da reserva, tmux e crontabs continuam rodando (o preparo os confina nas
+    CPUs do resto). Logins sem ssh (console). Processos que você ou um administrador iniciarem.
+    Cache L3, banda de memória, disco e GPU são compartilhados, e nenhum preparo os isola.
+    Interrupções e threads do kernel ainda podem usar as CPUs de medição. Root pode tudo: o lock
+    coordena, não é uma barreira de segurança.
+
+ARQUIVOS
+    /etc/lock.conf         administradores e limites (ADMINS, CPU_LIMIT, MAX_DAYS, TUNE_KEEP_TIMERS)
+    /etc/lock.state        a reserva ativa
+    /run/lock-tune.state   o preparo: o que foi aplicado e o valor anterior (legível por todos)
+    /var/log/lock.log      histórico de reservas e preparos, com os valores aplicados
+
+CÓDIGOS DE SAÍDA
+    0  feito, ou nada a fazer
+    1  recusado ou falhou (a mensagem diz por quê); em tune status, preparo ausente ou alterado
+    2  comando desconhecido
+
+EXEMPLOS
+    Reserva curta, sem preparo:
+        sudo lock start --until "2026-12-10 18:00"
+        lock status
+        sudo lock stop
+
+    Preparo com os padrões e uma execução medida:
+        sudo lock tune apply
+        lock tune status > tune.txt
+        taskset -c "$(lock tune cpus)" python3 programa.py
+
+    Dois núcleos com as irmãs ligadas (programa com 4 threads), sem mexer no turbo:
+        sudo lock tune apply --cores 2 --sibling on --turbo keep
+        OMP_NUM_THREADS=4 taskset -c "$(lock tune cpus)" ./programa
+
+    Campanha de cerca de 1 mês, de 10/12/2026 a 07/01/2027, com renovações:
+        # agenda da máquina: "Nome (MEDE TEMPO)" de 10/12 a 07/01
+        sudo lock start --until "2026-12-24 09:00"        # em 10/12: até @MAX_DAYS@ dias
+        sudo lock tune apply
+        lock tune status > ~/resultados/tune-2026-12-10.txt
+        tmux new -s campanha
+        taskset -c "$(lock tune cpus --rest)" ./harness.sh
+        sudo lock extend --until "2027-01-03 09:00"       # em 20/12, antes do fim
+        sudo lock extend --until "2027-01-07 18:00"       # em 30/12
+        sudo lock stop                                    # em 07/01, ao terminar
+        grep tune /var/log/lock.log                       # o preparo ficou aplicado o tempo todo?
+
+    Um administrador encerra a reserva de outra pessoa (o preparo é desfeito junto):
+        sudo lock stop
+LOCK_HELP
+}
+
 usage() {
     cat <<EOF
-uso: sudo lock start --until "AAAA-MM-DD HH:MM"   reserva a máquina até a hora dada ($TIMEZONE_LABEL)
-     sudo lock stop                               encerra a reserva (quem reservou ou um administrador)
-     lock status                                  mostra a reserva ativa
-     lock --version
+uso: sudo lock start --until "AAAA-MM-DD HH:MM"    reserva a máquina até a hora dada ($TIMEZONE_LABEL)
+     sudo lock extend --until "AAAA-MM-DD HH:MM"   muda o fim da reserva ativa para mais tarde
+     sudo lock stop                                encerra a reserva (quem reservou ou um administrador)
+     lock status                                   mostra a reserva ativa
+     sudo lock tune apply|restore                  prepara a máquina para medir tempo / desfaz
+     lock tune status|cpus                         confere o preparo / mostra as CPUs de medição
+     lock help                                     o manual completo; lock --version
 EOF
 }
 
 case "${1:-}" in
     start)  shift; cmd_start "$@" ;;
+    extend) shift; cmd_extend "$@" ;;
     stop)   shift; cmd_stop "$@" ;;
+    warn)   shift; cmd_warn "$@" ;;
+    tune)   shift; cmd_tune "$@" ;;
     status) cmd_status ;;
     --version|version) echo "lock $VERSION" ;;
-    -h|--help|help) usage ;;
+    -h|--help|help) help_text ;;
     *) usage >&2; exit 2 ;;
 esac

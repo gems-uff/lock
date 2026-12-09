@@ -328,7 +328,8 @@ load helper
     [ "$status" -eq 0 ]
     [[ "${lines[0]}" == "Reserva ativa em testhost: Alice Owner (alice) está medindo tempo até "*" (hora de Brasília)." ]]
     [ "${lines[1]}" = "Logins por ssh só para: admin alice. Em caso de urgência, fale com Alice Owner." ]
-    [ "${#lines[@]}" -eq 2 ]
+    [[ "${lines[2]}" =~ ^Faltam\ [0-9]+\ min\.$ ]]
+    [ "${#lines[@]}" -eq 3 ]
 }
 
 @test "configuration file overrides limits and time zone label" {
@@ -343,4 +344,197 @@ EOF
     [ "$status" -eq 0 ]
     [ "$(cut -d'|' -f2 "$R/etc/lock.state")" = "$(TZ=UTC gdate -d "$u" +%s)" ]
     grep -q "(UTC)" "$R/etc/lock.banner"
+}
+
+# ---------------------------------------------------------------- extend
+
+@test "extend without a reservation is refused" {
+    as alice extend --until "$(until_in 60)"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"não há reserva ativa"* ]]
+}
+
+@test "extend by the owner moves banner, state and timer, and tells everyone" {
+    start_reservation alice
+    : > "$R/calls.log"
+    u=$(until_in 120)
+    as alice extend --until "$u"
+    [ "$status" -eq 0 ]
+    [[ "$output" == "Reserva de Alice Owner (alice) estendida até "*" (hora de Brasília). Atualize a agenda da máquina." ]]
+    expected=$(TZ=America/Sao_Paulo gdate -d "$u" +%s)
+    [ "$(cut -d'|' -f2 "$R/etc/lock.state")" = "$expected" ]
+    grep -q "^alice|[0-9]*|Alice Owner$" "$R/etc/lock.state"
+    grep -q "até $(TZ=America/Sao_Paulo gdate -d "@$expected" '+%d/%m/%Y %H:%M') (hora de Brasília)" "$R/etc/lock.banner"
+    [ ! -e "$R/etc/lock.banner.new" ] && [ ! -e "$R/etc/lock.banner.old" ]
+    calls | grep -qx "systemctl stop lock-stop.timer"
+    calls | grep -q "systemd-run .*--unit=lock-stop .*--on-calendar=$(TZ=UTC gdate -d "@$expected" '+%Y-%m-%d %H:%M:%S') UTC .* stop --timer$"
+    calls | grep -q "^wall A reserva de Alice Owner (alice) em testhost foi estendida até"
+    # the sshd configuration is untouched: the banner file is read at every connection
+    refute_call "try-reload"
+    grep -qx "AllowUsers admin alice" "$R/etc/ssh/sshd_config.d/00-lock.conf"
+}
+
+@test "extend by a third party is refused; by an administrator it is accepted" {
+    start_reservation alice
+    before=$(cat "$R/etc/lock.state")
+    as bob extend --until "$(until_in 120)"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"a reserva é de Alice Owner (alice)"*"estendê-la"* ]]
+    [ "$(cat "$R/etc/lock.state")" = "$before" ]
+    as admin extend --until "$(until_in 120)"
+    [ "$status" -eq 0 ]
+    grep -q "^alice|" "$R/etc/lock.state"
+}
+
+@test "extend validates the argument and the new end" {
+    start_reservation alice
+    before=$(cat "$R/etc/lock.state")
+    as alice extend
+    [ "$status" -eq 1 ]; [[ "$output" == *"uso: sudo lock extend --until"* ]]
+    as alice extend --until "amanhã"
+    [ "$status" -eq 1 ]; [[ "$output" == *"não entendi a hora"* ]]
+    as alice extend --until "$(until_in 10)"
+    [ "$status" -eq 1 ]; [[ "$output" == *"não é depois do atual"* ]]
+    as alice extend --until "$(until_in 30)"
+    [ "$status" -eq 1 ]; [[ "$output" == *"não é depois do atual"* ]]
+    as alice extend --until "$(until_in $((15 * 24 * 60)))"
+    [ "$status" -eq 1 ]; [[ "$output" == *"a mais de 14 dias de agora"* ]]
+    as alice extend --until "$(until_in 120)" --name x
+    [ "$status" -eq 1 ]; [[ "$output" == *"argumento desconhecido: --name (uso: sudo lock extend"* ]]
+    LOCK_TEST_UID=1001 as alice extend --until "$(until_in 120)"
+    [ "$status" -eq 1 ]; [[ "$output" == *"rode com sudo"* ]]
+    [ "$(cat "$R/etc/lock.state")" = "$before" ]
+}
+
+@test "extend may take the reservation past MAX_DAYS since the start, never past MAX_DAYS from now" {
+    as alice start --until "$(until_in $((10 * 24 * 60)))"
+    [ "$status" -eq 0 ]
+    as alice extend --until "$(until_in $((13 * 24 * 60)))"
+    [ "$status" -eq 0 ]
+    as alice extend --until "$(until_in $((14 * 24 * 60 + 60)))"
+    [ "$status" -eq 1 ]
+}
+
+@test "extend puts the old banner and the old timer back when the new timer cannot be created" {
+    start_reservation alice
+    old_state=$(cat "$R/etc/lock.state"); old_banner=$(cat "$R/etc/lock.banner")
+    old_end=$(cut -d'|' -f2 "$R/etc/lock.state")
+    : > "$R/calls.log"
+    touch "$R/stub/systemd_run_fail_once"
+    as alice extend --until "$(until_in 120)"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"não consegui agendar o novo fim; nada mudou"* ]]
+    [ "$(cat "$R/etc/lock.state")" = "$old_state" ]
+    [ "$(cat "$R/etc/lock.banner")" = "$old_banner" ]
+    [ ! -e "$R/etc/lock.banner.old" ]
+    [ "$(calls | grep -c '^systemd-run ')" -eq 2 ]
+    calls | grep '^systemd-run ' | tail -1 | grep -q -- "--on-calendar=$(TZ=UTC gdate -d "@$old_end" '+%Y-%m-%d %H:%M:%S') UTC"
+}
+
+# ---------------------------------------------------------------- warning 24 h before the end
+
+@test "a reservation of more than 24 h gets a warning timer; extend moves it" {
+    as alice start --until "$(until_in $((3 * 24 * 60)))"
+    [ "$status" -eq 0 ]
+    end=$(cut -d'|' -f2 "$R/etc/lock.state")
+    calls | grep -q "^systemd-run .*--unit=lock-warn .*--on-calendar=$(TZ=UTC gdate -d "@$((end - 86400))" '+%Y-%m-%d %H:%M:%S') UTC .* warn --timer$"
+    : > "$R/calls.log"
+    as alice extend --until "$(until_in $((5 * 24 * 60)))"
+    [ "$status" -eq 0 ]
+    end=$(cut -d'|' -f2 "$R/etc/lock.state")
+    calls | grep -qx "systemctl stop lock-warn.timer"
+    calls | grep -q "^systemd-run .*--unit=lock-warn .*--on-calendar=$(TZ=UTC gdate -d "@$((end - 86400))" '+%Y-%m-%d %H:%M:%S') UTC"
+    as alice stop
+    calls | grep -qx "systemctl stop lock-warn.timer"
+}
+
+@test "a reservation of less than 24 h gets no warning timer" {
+    start_reservation alice
+    refute_call "unit=lock-warn"
+}
+
+@test "warn --timer writes to the owner's terminals and mails the owner, and nobody else" {
+    as alice start --until "$(until_in $((3 * 24 * 60)))"
+    printf '7 1001 alice - 700 user pts/0 no -\n8 1001 alice - 701 user - no -\n9 1002 bob - 702 user pts/1 no -\n10 1001 alice - 703 manager - no -\n' > "$R/stub/sessions"
+    : > "$R/dev/pts/0"; : > "$R/dev/pts/1"
+    # a stale or early firing is ignored: set the end 20 h away
+    echo "alice|$(( $(gdate +%s) + 20 * 3600 ))|Alice Owner" > "$R/etc/lock.state"
+    run "$LOCK" warn --timer
+    [ "$status" -eq 0 ]
+    grep -q "a reserva de Alice Owner em testhost termina em" "$R/dev/pts/0"
+    grep -q "sudo lock extend --until" "$R/dev/pts/0"
+    [ ! -s "$R/dev/pts/1" ]
+    assert_call '^mail -s lock: sua reserva em testhost termina em \(20 h 0\|19 h 59\) min alice$'
+    grep -q "sudo lock extend" "$R/stub/mail_body"
+    refute_call "mail .*admin"
+    grep -q "| aviso | dono=alice" "$R/var/log/lock.log"
+}
+
+@test "a failure to send the warning mail is only logged" {
+    start_reservation alice
+    echo 1 > "$R/stub/mail_rc"
+    echo "alice|$(( $(gdate +%s) + 20 * 3600 ))|Alice Owner" > "$R/etc/lock.state"
+    run "$LOCK" warn --timer
+    [ "$status" -eq 0 ]
+    grep -q "falha ao enviar o e-mail a alice" "$R/var/log/lock.log"
+}
+
+@test "warn is internal: refused through sudo, silent without a reservation or when stale" {
+    start_reservation alice
+    as alice warn --timer
+    [ "$status" -eq 1 ]; [[ "$output" == *"só para o systemd"* ]]
+    as alice warn
+    [ "$status" -eq 1 ]; [[ "$output" == *"comando interno"* ]]
+    : > "$R/calls.log"
+    echo "alice|$(( $(gdate +%s) + 3 * 86400 ))|Alice Owner" > "$R/etc/lock.state"
+    run "$LOCK" warn --timer                 # 3 days left: a stale timer (the extend replaced it) stays quiet
+    [ "$status" -eq 0 ]
+    refute_call "^mail"
+    rm "$R/etc/lock.state"
+    run "$LOCK" warn --timer
+    [ "$status" -eq 0 ]; [ -z "$output" ]
+}
+
+# ---------------------------------------------------------------- log and status
+
+@test "lock.log records start, extend and stop" {
+    start_reservation alice
+    as alice extend --until "$(until_in 120)"
+    as alice stop
+    grep -q "| testhost | alice | start | dono=alice fim=" "$R/var/log/lock.log"
+    grep -q "| testhost | alice | extend | dono=alice fim_antes=" "$R/var/log/lock.log"
+    grep -q "| testhost | alice | stop | dono=alice modo=pedido" "$R/var/log/lock.log"
+    [ "$(wc -l < "$R/var/log/lock.log" | tr -d ' ')" -eq 3 ]
+}
+
+@test "a log that cannot be written breaks nothing" {
+    rm -rf "$R/var/log"
+    start_reservation alice
+    as alice stop
+    [ "$status" -eq 0 ]
+}
+
+@test "status shows how long is left" {
+    as alice start --until "$(until_in $((3 * 24 * 60 + 90)))"
+    run "$LOCK" status
+    [[ "$output" == *"Faltam 3 d 1 h."* ]]
+}
+
+@test "lock help has the manual, with the numbers of the configuration" {
+    run "$LOCK" help
+    [ "$status" -eq 0 ]
+    [[ "$output" == "LOCK(1)"* ]]
+    [[ "$output" == *"no máximo 14 dias a partir de agora. Recusa"* ]]
+    [[ "$output" == *"usando CPU agora (10%"* ]]
+    [[ "$output" == *"Pelo menos 2 CPUs ficam para o resto"* ]]
+    [[ "$output" == *"Pelo menos 4G ficam para o sistema"* ]]
+    [[ "$output" == *"lidas e mostradas na hora de Brasília"* ]]
+    [[ "$output" != *"@"[A-Z]*"@"* ]]
+    printf 'MAX_DAYS=7\nCPU_LIMIT=25\nTUNE_MIN_REST=3\nTUNE_MEM_RESERVE=8G\nTIMEZONE_LABEL="UTC"\n' >> "$R/etc/lock.conf"
+    run "$LOCK" help
+    [[ "$output" == *"no máximo 7 dias a partir de agora. Recusa"* ]]
+    [[ "$output" == *"usando CPU agora (25%"* ]]
+    [[ "$output" == *"Pelo menos 3 CPUs"* ]]
+    [[ "$output" == *"Pelo menos 8G ficam"* ]]
+    [[ "$output" == *"mostradas na UTC"* ]]
 }
