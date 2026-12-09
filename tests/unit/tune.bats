@@ -322,6 +322,18 @@ cpus_of() { as alice tune apply "$@"; [ "$status" -eq 0 ] || { echo "$output" >&
     [[ "$output" == *"1 processos de outros estão fixados só em CPUs de medição ou desligadas"*"bob(pid 600)"* ]]
 }
 
+@test "the pinned-process warning survives a /proc/PID that cannot be read" {
+    tune_setup phoenix
+    mkdir -p "$R/proc/590" "$R/proc/600"
+    printf 'Name:\tx\nUid:\t1002\t1002\t1002\t1002\nCpus_allowed_list:\t5\n' > "$R/proc/590/status"
+    chmod 000 "$R/proc/590/status"           # the process vanished (or is unreadable) between the glob and the read
+    printf 'Name:\tx\nUid:\t1002\t1002\t1002\t1002\nCpus_allowed_list:\t5\n' > "$R/proc/600/status"
+    echo "600 1002 bob" >> "$R/stub/ps"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1 processos de outros estão fixados só em CPUs de medição ou desligadas"*"bob(pid 600)"* ]]
+}
+
 # ---------------------------------------------------------------- restore
 
 @test "restore gives back exactly the previous values (pegasus: schedutil, no EPP)" {
@@ -717,6 +729,31 @@ failing_step() {   # failing_step LABEL SETUP-COMMAND
     [[ "$output" == *"throttle_pacote=0"* ]]
     [[ "$output" == *"throttle_nucleo=5:0"* ]]
     [[ "$output" != *"divergencia"* ]]
+}
+
+@test "tune status does not abort when the temperature or a frequency cannot be read" {
+    tune_setup phoenix
+    as alice tune apply
+    chmod 000 "$R/sys/class/hwmon/hwmon9/temp1_input"
+    : > "$R/sys/devices/system/cpu/cpu5/cpufreq/scaling_cur_freq"      # readable but empty
+    as alice tune status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"leitura_em="* ]]
+    [[ "$output" == *"throttle_nucleo="* ]]
+    [[ "$output" != *"temp_pacote_c="* ]]
+    rm -f "$R/sys/class/hwmon/hwmon9/temp1_input"
+    as alice tune status
+    [ "$status" -eq 0 ]; [[ "$output" == *"throttle_nucleo="* ]]
+}
+
+@test "tune status -q exits 1, not 0, when there are 256 divergences" {
+    tune_setup phoenix
+    as alice tune apply
+    for _ in $(seq 256); do echo "desligada=5" >> "$R/run/lock-tune.state"; done     # CPU 5 is online: 256 divergences
+    as alice tune status -q
+    [ "$status" -eq 1 ]
+    as alice tune status
+    [ "$status" -eq 1 ]; [[ "$output" == *"256 divergencia(s)"* ]]
 }
 
 @test "tune status -q only answers with the exit code" {

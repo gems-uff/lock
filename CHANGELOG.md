@@ -28,6 +28,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   the log) and handles `AllowedCPUs` with several ranges (systemd prints them separated by blanks).
 - `extend` also needs the new end to be more than 1 min away (as `start` does); `stop` without a reservation but
   with a leftover preparation undoes it (owner or administrator); `--mem` has a floor of 512M.
+- `tune status` no longer aborts when the temperature or a frequency cannot be read, and its exit code cannot wrap
+  to 0 with 256 divergences; the pinned-process warning tolerates processes that vanish and forks once per process
+  at most. The help and the example tell to start `tmux` pinned to the rest CPUs.
 - Not done, and why: confining the owner's own sessions to the rest by default is impossible without root (a process
   cannot leave its cgroup's cpuset, so `taskset` on the measurement CPUs would fail); the help tells the owner to
   pin the harness to the rest and each run to the measurement CPUs.

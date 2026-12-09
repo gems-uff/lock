@@ -72,6 +72,7 @@ $ sudo lock tune apply                       # defaults: 1 core, sibling off, co
 $ lock tune status > tune.txt                # what was applied, whether it still holds, frequency and temperature
 $ taskset -c "$(lock tune cpus)" python3 programa.py
 $ taskset -c "$(lock tune cpus --rest)" ./harness.sh      # the driver of the runs stays outside the measurement CPUs
+$ taskset -c "$(lock tune cpus --rest)" tmux new -s campanha   # same for tmux: everything started in it inherits the rest CPUs
 $ sudo lock tune restore                     # or lock stop, or the end of the reservation, or a reboot
 ```
 

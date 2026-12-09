@@ -944,16 +944,35 @@ tune_abort() {
     exit 1
 }
 
-# others' processes whose CPUs are all among the ones taken away from them: the kernel overrides their affinity
+# 0 if every CPU of the list $1 ("0-2,4") is in the set $2 (" 3 4 5 ", blanks around); pure bash, no fork
+cpus_within() {
+    local part a b IFS=,
+    for part in $1; do
+        case "$part" in
+            *-*) a=${part%-*}; b=${part#*-}; while [ "$a" -le "$b" ]; do case "$2" in *" $a "*) ;; *) return 1 ;; esac; a=$((a + 1)); done ;;
+            "") ;;
+            *) case "$2" in *" $part "*) ;; *) return 1 ;; esac ;;
+        esac
+    done
+    return 0
+}
+
+# others' processes whose CPUs are all among the ones taken away from them: the kernel overrides their affinity.
+# A process that vanishes while we read it is skipped.
 tune_affinity_warn() {
-    local f pid uid list n all both="$M $S" out="" c=0
-    while read -r f uid list; do
-        pid=${f#"$PROC"/}; pid=${pid%/status}
-        [ "$uid" -ge 1000 ] 2>/dev/null && [ "$uid" != "$OWNER_UID" ] || continue
-        all=1; for n in $(expand "$list"); do in_list "$n" "$(expand "$both")" || all=0; done
-        [ "$all" = 1 ] || continue
-        c=$((c + 1)); [ "$c" -gt 5 ] || out="$out $(ps -o user= -p "$pid" 2>/dev/null)(pid $pid)"
-    done < <(awk '/^Uid:/ {u = $2} /^Cpus_allowed_list:/ {print FILENAME, u, $2}' "$PROC"/[0-9]*/status 2>/dev/null)
+    local p pid uid="" list="" k v taken out="" c=0
+    taken=" $(expand "$M") $(expand "$S") "
+    for p in "$PROC"/[0-9]*; do
+        uid=""; list=""
+        { while read -r k v; do
+            case "$k" in Uid:) uid=${v%%[[:space:]]*} ;; Cpus_allowed_list:) list=$v ;; esac
+            [ -z "$uid" ] || [ -z "$list" ] || break
+        done < "$p/status"; } 2>/dev/null
+        [ -n "$list" ] && [ "$uid" -ge 1000 ] 2>/dev/null && [ "$uid" != "$OWNER_UID" ] || continue
+        cpus_within "$list" "$taken" || continue
+        pid=${p##*/}; c=$((c + 1))
+        [ "$c" -gt 5 ] || out="$out $(ps -o user= -p "$pid" 2>/dev/null)(pid $pid)"
+    done
     [ "$c" -eq 0 ] || echo "lock: AVISO: $c processos de outros estão fixados só em CPUs de medição ou desligadas (o kernel muda a afinidade deles):$out" >&2
 }
 
@@ -1033,7 +1052,7 @@ tune_check() {
     if [ -n "$(sget max_perf_pct)" ] && [ -r "$f" ] && [ "$(cat "$f")" != "$(sget max_perf_pct)" ]; then
         echo "divergencia=max_perf_pct:$(cat "$f")"; c=$((c + 1))
     fi
-    return "$c"
+    return $(( c > 0 ))      # a count above 255 would wrap to 0; the callers that need the count count the lines
 }
 
 tune_status() {
@@ -1048,18 +1067,21 @@ tune_status() {
     fi
     if [ "$quiet" = 1 ]; then tune_check >/dev/null; return $(( $? > 0 )); fi
     cat "$TUNE_STATE"
-    out=$(tune_check); c=$?
+    out=$(tune_check); c=$(printf '%s' "$out" | grep -c .)
     if [ "$c" -eq 0 ]; then echo "# conferido em $($DATE '+%F %T %z'): ok"
     else echo "# conferido em $($DATE '+%F %T %z'): $c divergencia(s)"; echo "$out"; fi
     # readings of the moment, to be kept with the results
     echo "leitura_em=$($DATE '+%F %T %z')"
     out=""; for n in $(expand "$(sget cpus_medicao)"); do
-        [ -r "$CPUDIR/cpu$n/cpufreq/scaling_cur_freq" ] && out="$out$n:$(( $(cat "$CPUDIR/cpu$n/cpufreq/scaling_cur_freq") / 1000 )) "
+        h=$(cat "$CPUDIR/cpu$n/cpufreq/scaling_cur_freq" 2>/dev/null)
+        [[ "$h" =~ ^[0-9]+$ ]] && out="$out$n:$((h / 1000)) "
     done
     [ -z "$out" ] || echo "freq_mhz=${out% }"
     for h in "$SYS"/class/hwmon/hwmon*; do
         [ "$(cat "$h/name" 2>/dev/null)" = coretemp ] || continue
-        echo "temp_pacote_c=$(( $(cat "$h/temp1_input") / 1000 ))"; break
+        d=$(cat "$h/temp1_input" 2>/dev/null)
+        [[ "$d" =~ ^[0-9]+$ ]] && echo "temp_pacote_c=$((d / 1000))"
+        break
     done
     n=$(expand "$(sget cpus_medicao)"); read -r n _ <<< "$n"
     [ -r "$CPUDIR/cpu$n/thermal_throttle/package_throttle_count" ] && echo "throttle_pacote=$(cat "$CPUDIR/cpu$n/thermal_throttle/package_throttle_count")"
@@ -1235,6 +1257,11 @@ COMO RODAR O EXPERIMENTO NAS CPUs DE MEDIÇÃO
 
         taskset -c "$(lock tune cpus --rest)" ./harness.sh
 
+    O mesmo vale para o tmux: abra-o já nas CPUs do resto, e tudo o que nascer dentro dele herda
+    a afinidade (senão o tmux e o que você rodar nele sem taskset podem cair nas CPUs de medição):
+
+        taskset -c "$(lock tune cpus --rest)" tmux new -s campanha
+
     Em Python, os.sched_setaffinity faz o mesmo. Variáveis como OMP_NUM_THREADS ficam com o
     experimento. Teto de memória só para uma execução (sem sudo):
 
@@ -1287,8 +1314,8 @@ EXEMPLOS
         sudo lock start --until "2026-12-24 09:00"        # em 10/12: até @MAX_DAYS@ dias
         sudo lock tune apply
         lock tune status > ~/resultados/tune-2026-12-10.txt
-        tmux new -s campanha
-        taskset -c "$(lock tune cpus --rest)" ./harness.sh
+        taskset -c "$(lock tune cpus --rest)" tmux new -s campanha    # o tmux também nas CPUs do resto
+        ./harness.sh                                      # dentro do tmux: herda as CPUs do resto
         sudo lock extend --until "2027-01-03 09:00"       # em 20/12, antes do fim
         sudo lock extend --until "2027-01-07 18:00"       # em 30/12
         sudo lock stop                                    # em 07/01, ao terminar
