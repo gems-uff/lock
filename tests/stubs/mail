@@ -1,0 +1,6 @@
+#!/bin/bash
+# test double for mail: records the call in $LOCK_TEST_ROOT/calls.log and the message in stub/mail_body
+echo "mail $*" >> "$LOCK_TEST_ROOT/calls.log"
+S=$LOCK_TEST_ROOT/stub
+cat > "$S/mail_body"
+exit "$(cat "$S/mail_rc" 2>/dev/null || echo 0)"

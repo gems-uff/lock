@@ -2,4 +2,6 @@
 # test double for systemd-run: records the call in $LOCK_TEST_ROOT/calls.log
 echo "systemd-run $*" >> "$LOCK_TEST_ROOT/calls.log"
 S=$LOCK_TEST_ROOT/stub
+# stub/systemd_run_fail_once makes only the next call fail
+if [ -e "$S/systemd_run_fail_once" ]; then rm -f "$S/systemd_run_fail_once"; exit 1; fi
 exit "$(cat "$S/systemd_run_rc" 2>/dev/null || echo 0)"

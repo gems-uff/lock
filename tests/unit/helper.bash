@@ -12,7 +12,7 @@ setup() {
     fi
     R=$(mktemp -d)
     export LOCK_TEST_ROOT=$R LOCK_TEST_UID=0
-    mkdir -p "$R"/etc/ssh/sshd_config.d "$R"/run "$R"/proc "$R"/var/spool/cron/crontabs "$R"/stub
+    mkdir -p "$R"/etc/ssh/sshd_config.d "$R"/run "$R"/proc "$R"/var/spool/cron/crontabs "$R"/var/log "$R"/dev/pts "$R"/stub
     cat > "$R/etc/lock.conf" <<'EOF'
 ADMINS="admin"
 CPU_LIMIT=10
@@ -67,7 +67,64 @@ start_reservation() { as "${1:-alice}" start --until "$(until_in 30)"; [ "$statu
 
 calls() { cat "$R/calls.log"; }
 
+# fails, showing the calls, unless a command matching the regex was called
+assert_call() { grep -q "$1" "$R/calls.log" || { echo "no call matching '$1' in:" >&2; cat "$R/calls.log" >&2; return 1; }; }
+
 # fails if a command matching the regex was called (a bare "! cmd" does not fail a bats test)
 refute_call() {
     if grep -q "$1" "$R/calls.log"; then echo "unexpected call matching '$1':" >&2; grep "$1" "$R/calls.log" >&2; return 1; fi
 }
+
+# a fake /sys of one of the lab servers (see fake-sys.sh) and its memory
+fake_sys() {
+    bash "$REPO/tests/unit/fake-sys.sh" "$R/sys" "$1"
+    case "$1" in
+        pegasus) echo "MemTotal: 16310036 kB" ;;
+        phoenix) echo "MemTotal: 32794960 kB" ;;
+        griffin) echo "MemTotal: 131721552 kB" ;;
+    esac > "$R/proc/meminfo"
+}
+
+# active systemd timers and services: fake_timers a.timer b.timer ...
+fake_timers() {
+    local t
+    for t in "$@"; do echo "$t loaded active waiting description of $t"; done > "$R/stub/timers"
+    printf '%s\n' "$@" > "$R/stub/active"
+}
+
+# slices and scopes the fake systemd lists
+fake_units() {
+    {
+        echo "init.scope loaded active running System and Service Manager"
+        echo "system.slice loaded active active System Slice"
+        echo "user.slice loaded active active User and Session Slice"
+        echo "-.slice loaded active active Root Slice"
+        echo "machine.slice loaded active active Virtual Machine and Container Slice"
+        echo "system-getty.slice loaded active active Slice /system/getty"
+    } > "$R/stub/units_top"
+    {
+        echo "user-1001.slice loaded active active User Slice of UID 1001"
+        echo "user-1002.slice loaded active active User Slice of UID 1002"
+        echo "user-1003.slice loaded active active User Slice of UID 1003"
+        echo "user.slice loaded active active User and Session Slice"
+    } > "$R/stub/slices"
+}
+
+# every file of the fake /sys with its content, to compare before and after
+sys_snapshot() { (cd "$R/sys" && find . -type f | sort | while read -r f; do echo "$f=$(cat "$f")"; done); }
+
+# one key of the tune state file
+tstate() { awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$R/run/lock-tune.state"; }
+
+# the standard scenario of the tune tests: Alice has a reservation on the fake machine $1
+tune_setup() {
+    fake_sys "${1:-phoenix}"
+    fake_units
+    fake_timers anacron.timer apt-daily.timer fstrim.timer sysstat-collect.timer logrotate.timer lock-stop.timer
+    echo unattended-upgrades.service >> "$R/stub/active"
+    start_reservation alice
+    : > "$R/calls.log"
+}
+
+# fails if the fake systemd reports the unit as active
+refute_active() { if grep -qxF "$1" "$R/stub/active"; then echo "$1 is still active" >&2; return 1; fi; }

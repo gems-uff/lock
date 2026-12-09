@@ -1,4 +1,37 @@
 #!/bin/bash
-# test double for systemctl: records the call in $LOCK_TEST_ROOT/calls.log
+# test double for systemctl: records the call in $LOCK_TEST_ROOT/calls.log and answers from files in $LOCK_TEST_ROOT/stub:
+#   timers, units_top, slices   output of the matching "list-units" (one unit per line, name first)
+#   active                      units that "is-active" reports as active (one per line); stop removes, start adds
+#   prop_UNIT_PROPERTY          what "show -p PROPERTY --value UNIT" prints (default: empty for AllowedCPUs, else infinity)
+#   systemctl_fail              fixed strings; a call that contains any of them fails with status 1
+# set-property writes prop_UNIT_PROPERTY and a drop-in under run/systemd/system.control, like systemd does.
 echo "systemctl $*" >> "$LOCK_TEST_ROOT/calls.log"
+S=$LOCK_TEST_ROOT/stub
+if [ -s "$S/systemctl_fail" ] && grep -qF -f "$S/systemctl_fail" <<< "systemctl $*"; then exit 1; fi
+case "$1" in
+    list-units)
+        case "$*" in
+            *--type=timer*) cat "$S/timers" 2>/dev/null ;;
+            *--type=slice,scope*) cat "$S/units_top" 2>/dev/null ;;
+            *--type=slice*) cat "$S/slices" 2>/dev/null ;;
+        esac ;;
+    show)
+        prop=$3; unit=${*: -1}
+        if [ -e "$S/prop_${unit}_$prop" ]; then cat "$S/prop_${unit}_$prop"
+        elif [ "$prop" = AllowedCPUs ]; then echo
+        else echo infinity; fi ;;
+    is-active)
+        shift; [ "$1" = -q ] && shift
+        for u in "$@"; do grep -qxF "$u" "$S/active" 2>/dev/null && exit 0; done
+        exit 3 ;;
+    stop) grep -vxF "$2" "$S/active" > "$S/active.new" 2>/dev/null; mv "$S/active.new" "$S/active" 2>/dev/null; exit 0 ;;
+    start) grep -qxF "$2" "$S/active" 2>/dev/null || echo "$2" >> "$S/active"; exit 0 ;;
+    set-property)
+        unit=$3; shift 3
+        mkdir -p "$LOCK_TEST_ROOT/run/systemd/system.control/$unit.d"
+        for kv in "$@"; do
+            echo "${kv#*=}" > "$S/prop_${unit}_${kv%%=*}"
+            printf '[Slice]\n%s\n' "$kv" > "$LOCK_TEST_ROOT/run/systemd/system.control/$unit.d/50-${kv%%=*}.conf"
+        done ;;
+esac
 exit 0

@@ -1,0 +1,4 @@
+#!/bin/bash
+# test double for pgrep: records the call in $LOCK_TEST_ROOT/calls.log; "finds" a process only if stub/apt_running exists
+echo "pgrep $*" >> "$LOCK_TEST_ROOT/calls.log"
+[ -e "$LOCK_TEST_ROOT/stub/apt_running" ]
