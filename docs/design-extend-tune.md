@@ -904,3 +904,5 @@ systemctl list-units --type=slice --plain --no-legend | awk '{print $1}' | grep 
   `lock-warn.timer`: comportamento previsto), comportamento depois de reboot.
 - Observação do teste: o `apt-daily.service` disparou logo depois do `start` e o primeiro `tune apply` foi
   recusado por ~4 min (apt baixando pacotes). Recusa correta; avaliar esperar com limite de tempo.
+- **phoenix** (09/12, ~13:00): mesmo ciclo, já com a espera pelo apt; passou, estado idêntico depois. Ficou
+  instalada a 1.1.0 (cópias da 1.0.0 em `/root/`). Merge no `main` e instalação na pegasus em seguida.
