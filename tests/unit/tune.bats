@@ -63,6 +63,17 @@ load helper
     refute_call "^wall"
 }
 
+@test "tune apply refuses --mem below 512M" {
+    tune_setup phoenix
+    as alice tune apply --mem 100M
+    [ "$status" -eq 1 ]; [[ "$output" == *"--mem: o mínimo é 512M"* ]]
+    as alice tune apply --mem 511M
+    [ "$status" -eq 1 ]
+    [ ! -e "$R/run/lock-tune.state" ]
+    as alice tune apply --mem 512M
+    [ "$status" -eq 0 ]
+}
+
 @test "tune apply refuses --mem above the machine's limit" {
     tune_setup phoenix                       # 32027 MiB, minus 4G for the system: 27G fits, 28G does not
     as alice tune apply --mem 28G
@@ -597,6 +608,38 @@ failing_step() {   # failing_step LABEL SETUP-COMMAND
     [ ! -e "$R/run/lock-tune.state" ]
     [ ! -e "$R/etc/lock.state" ]
     grep -q "| tune restore | pelo stop (pedido)" "$R/var/log/lock.log"
+}
+
+@test "stop without a reservation but with a leftover preparation undoes it (owner or administrator)" {
+    tune_setup phoenix
+    before=$(sys_snapshot)
+    as alice tune apply
+    rm "$R/etc/lock.state"
+    as bob stop
+    [ "$status" -eq 1 ]; [[ "$output" == *"a reserva é de Alice Owner (alice)"*"desfazer o preparo"* ]]
+    [ -e "$R/run/lock-tune.state" ]
+    as alice stop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"o preparo (tune) que tinha sobrado foi desfeito"* ]]
+    [[ "$output" != *"nada a desfazer"* ]]
+    [ ! -e "$R/run/lock-tune.state" ]
+    [ "$(sys_snapshot)" = "$before" ]
+}
+
+@test "stop without reservation and without a preparation still says there is nothing to undo" {
+    tune_setup phoenix
+    as alice stop
+    as alice stop
+    [ "$status" -eq 0 ]; [[ "$output" == *"nada a desfazer"* ]]
+}
+
+@test "stop --boot leaves a leftover preparation alone" {
+    tune_setup phoenix
+    as alice tune apply
+    rm "$R/etc/lock.state"
+    run "$LOCK" stop --boot
+    [ "$status" -eq 0 ]
+    [ -e "$R/run/lock-tune.state" ]
 }
 
 @test "stop by a third party leaves the preparation alone" {

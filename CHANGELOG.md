@@ -26,6 +26,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - `lock tune restore --force` (administrators only): tries every item, lists what did not come back and discards the
   state. A plain restore treats a stopped timer or service that no longer exists or was masked as done (warning in
   the log) and handles `AllowedCPUs` with several ranges (systemd prints them separated by blanks).
+- `extend` also needs the new end to be more than 1 min away (as `start` does); `stop` without a reservation but
+  with a leftover preparation undoes it (owner or administrator); `--mem` has a floor of 512M.
 - Not done, and why: confining the owner's own sessions to the rest by default is impossible without root (a process
   cannot leave its cgroup's cpuset, so `taskset` on the measurement CPUs would fail); the help tells the owner to
   pin the harness to the rest and each run to the measurement CPUs.

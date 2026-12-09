@@ -406,6 +406,16 @@ EOF
     [ "$(cat "$R/etc/lock.state")" = "$before" ]
 }
 
+@test "extend refuses an end less than 1 min away, even when it is after the old end" {
+    start_reservation alice
+    now=$(date +%s)
+    echo "alice|$((now - 600))|Alice Owner" > "$R/etc/lock.state"      # the old end already passed
+    as alice extend --until "$(until_in 0)"
+    [ "$status" -eq 1 ]; [[ "$output" == *"já passou ou é daqui a menos de 1 min"* ]]
+    as alice extend --until "$(until_in 5)"
+    [ "$status" -eq 0 ]
+}
+
 @test "extend may take the reservation past MAX_DAYS since the start, never past MAX_DAYS from now" {
     as alice start --until "$(until_in $((10 * 24 * 60)))"
     [ "$status" -eq 0 ]

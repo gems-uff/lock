@@ -269,6 +269,7 @@ cmd_extend() {
     owner_or_admin "$owner" "$name" "estendê-la"
     now=$($DATE +%s)
     end=$(TZ=$TIMEZONE $DATE -d "$UNTIL" +%s 2>/dev/null) || die "não entendi a hora \"$UNTIL\"; use AAAA-MM-DD HH:MM"
+    [ "$end" -gt $((now + 60)) ] || die "o novo fim ($(when "$end")) já passou ou é daqui a menos de 1 min"
     [ "$end" -gt "$old_end" ] \
         || die "o novo fim ($(when "$end")) não é depois do atual ($(when "$old_end")); extend só estende (para acabar antes: sudo lock stop)"
     [ "$end" -le $((now + MAX_DAYS * 86400)) ] \
@@ -344,11 +345,18 @@ cmd_stop() {
     if [ -n "$mode" ]; then serialize wait; else serialize; fi
     if [ -r "$STATE" ]; then had=1; IFS='|' read -r owner end name < "$STATE"; fi
     [ "$had" = 0 ] || owner_or_admin "$owner" "$name" "encerrá-la"
+    # a preparation without a reservation (the state file was lost): stop undoes it too, for its owner or an admin
+    local orphan=0
+    if [ "$had" = 0 ] && [ "$mode" != --boot ] && [ -e "$TUNE_STATE" ]; then
+        orphan=1; owner=$(sget dono); name=$(full_name "$owner")
+        owner_or_admin "$owner" "$name" "desfazer o preparo"
+    fi
     # the preparation goes first; if some item cannot be undone, the reservation still ends and the state stays for
     # an administrator to run tune restore
-    if [ "$had" = 1 ] && [ "$mode" != --boot ] && [ -e "$TUNE_STATE" ]; then
+    if { [ "$had" = 1 ] || [ "$orphan" = 1 ]; } && [ "$mode" != --boot ] && [ -e "$TUNE_STATE" ]; then
         if tune_undo; then
             rm -f "$TUNE_STATE"; log_event "tune restore" "pelo stop ($how)"
+            [ "$orphan" = 0 ] || echo "Nenhuma reserva ativa; o preparo (tune) que tinha sobrado foi desfeito."
         else
             echo "lock: AVISO: o preparo (tune) não foi desfeito por completo; um administrador deve rodar: sudo lock tune restore" >&2
             log_event "tune restore" "FALHOU no stop; estado mantido"
@@ -369,7 +377,7 @@ cmd_stop() {
         [ "$mode" != --boot ] && wall "A reserva de $name ($owner) em $(hostname) terminou; logins liberados." 2>/dev/null
         echo "Reserva de $name ($owner) encerrada; logins liberados."
     else
-        [ "$mode" = --boot ] || echo "Nenhuma reserva ativa (nada a desfazer)."
+        [ "$mode" = --boot ] || [ "$orphan" = 1 ] || echo "Nenhuma reserva ativa (nada a desfazer)."
     fi
     return 0
 }
@@ -538,6 +546,7 @@ tune_parse() {
             --swap) case "$val" in off|on) O_SWAP=$val ;; *) die "--swap: off ou on" ;; esac ;;
             --mem)
                 if [ "$val" != none ] && ! [[ "$val" =~ ^[1-9][0-9]{0,6}[MG]$ ]]; then die "--mem: um tamanho como 28G ou 28000M, ou none"; fi
+                if [ "$val" != none ] && [ "$(to_mib "$val")" -lt 512 ]; then die "--mem: o mínimo é 512M"; fi
                 O_MEM=$val ;;
             --keep-timer)
                 [[ "$val" =~ ^[A-Za-z0-9@_.:-]{1,128}\.timer$ ]] || die "--keep-timer: o nome de um timer ativo (ex.: sysstat-collect.timer)"
@@ -1143,7 +1152,8 @@ COMANDOS
 
     stop
         Encerra a reserva: desfaz o preparo, se houver, libera os logins e cancela o fim
-        automático. Só quem reservou ou um administrador. Sem reserva, não faz nada.
+        automático. Só quem reservou ou um administrador. Sem reserva, não faz nada (a não ser que tenha
+        sobrado um preparo: aí o desfaz).
 
     status
         Mostra a reserva ativa (de quem, até quando, quanto falta) e, se houver, um resumo do
@@ -1210,8 +1220,8 @@ OPÇÕES DO TUNE
         off (padrão): nenhum processo seu vai para o swap; se a memória acabar, o kernel mata o
         seu maior processo, em vez de deixar o tempo medido inválido. on: não mexe.
     --mem <tamanho>|none
-        Teto de memória para o conjunto dos seus processos, em G ou M (ex.: 28G). Padrão: none.
-        Pelo menos @MEM_RESERVE@ ficam para o sistema.
+        Teto de memória para o conjunto dos seus processos, em G ou M (ex.: 28G; mínimo 512M).
+        Padrão: none. Pelo menos @MEM_RESERVE@ ficam para o sistema.
 
 COMO RODAR O EXPERIMENTO NAS CPUs DE MEDIÇÃO
     O lock não roda o seu programa. Depois do tune apply, só processos seus podem usar as CPUs
