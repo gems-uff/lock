@@ -16,6 +16,7 @@ SUDOERS=/etc/sudoers.d/80-lock
 MOTD_DIR=/etc/update-motd.d
 MOTD=$MOTD_DIR/05-lock
 UNIT=/etc/systemd/system/lock-cleanup.service
+LOGFILE=/var/log/lock.log
 SSHD_CONFIG=${SSHD_CONFIG:-/etc/ssh/sshd_config}
 SSHD_DROPIN_DIR=/etc/ssh/sshd_config.d
 
@@ -64,7 +65,7 @@ sshd_problems() {
 
 preflight() {
     local ok=1 c missing="" problems
-    for c in systemctl systemd-run sshd visudo flock getent loginctl awk ps install; do
+    for c in systemctl systemd-run sshd visudo flock getent loginctl awk ps install pgrep timeout; do
         command -v "$c" >/dev/null 2>&1 || PATH=$PATH:/usr/sbin:/sbin command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
     done
     [ -z "$missing" ] || { echo "missing commands:$missing" >&2; ok=0; }
@@ -108,6 +109,7 @@ do_install() {
     preflight
     run install -o root -g root -m 0755 "$HERE/src/lock" "$BIN"
     write_conf
+    if [ ! -e "$LOGFILE" ]; then run install -o root -g root -m 0644 /dev/null "$LOGFILE"; fi   # history; everyone may read it
     # sudoers: validate a hidden copy (files with a dot are ignored by @includedir) before putting it in place
     run install -o root -g root -m 0440 "$HERE/etc/sudoers.d/lock" "/etc/sudoers.d/.80-lock.new"
     if [ "$DRY_RUN" = 0 ] && ! visudo -c -f /etc/sudoers.d/.80-lock.new >/dev/null; then
@@ -128,11 +130,12 @@ do_install() {
 
 do_uninstall() {
     # whoever runs the installer as root may end any reservation, even if not in ADMINS
+    if [ -e /run/lock-tune.state ] && [ -x "$BIN" ]; then say "undoing the active tune first"; run env -u SUDO_USER "$BIN" tune restore; fi
     if [ -e /etc/lock.state ] && [ -x "$BIN" ]; then say "ending the active reservation first"; run env -u SUDO_USER "$BIN" stop; fi
     if [ -e "$UNIT" ]; then run systemctl disable --quiet lock-cleanup.service; fi
     run rm -f "$BIN" "$SUDOERS" "$MOTD" "$UNIT"
     run systemctl daemon-reload
-    if [ "$PURGE" = 1 ]; then run rm -f "$CONF"; else [ -e "$CONF" ] && say "kept $CONF (use --purge to remove it)"; fi
+    if [ "$PURGE" = 1 ]; then run rm -f "$CONF" "$LOGFILE"; else [ -e "$CONF" ] && say "kept $CONF and $LOGFILE (use --purge to remove them)"; fi
     say "lock removed"
 }
 
