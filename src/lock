@@ -492,7 +492,13 @@ st() { printf '%s=%s\n' "$1" "$2" >> "$TUNE_STATE"; }
 sget() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { v = substr($0, length(k) + 2) } END { print v }' "$TUNE_STATE" 2>/dev/null; }
 sget_all() { awk -F= -v k="$1" '$0 !~ /^#/ && $1 == k { print substr($0, length(k) + 2) }' "$TUNE_STATE" 2>/dev/null; }
 # writes a value to a /sys file and reads it back: the kernel may accept and adjust it
-wsys() { { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1; [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+# (test hook: with LOCK_TEST_ROOT, $ROOT/stub/on_sys_write may imitate what the kernel does after a write, such as
+# making the cpufreq files of a CPU that went offline refuse writes)
+wsys() {
+    { printf '%s\n' "$2" > "$1"; } 2>/dev/null || return 1
+    [ -z "$ROOT" ] || [ ! -x "$ROOT/stub/on_sys_write" ] || "$ROOT/stub/on_sys_write" "$1"
+    [ "$(cat "$1" 2>/dev/null)" = "$2" ]
+}
 fail_step() { STEP_ERR="$*"; return 1; }
 
 tune_summary() {
@@ -819,7 +825,8 @@ tune_apply() {
     local t k kb max
     if [ "$REAPPLY" = 1 ]; then
         M=$(sget cpus_medicao); S=$(sget cpus_desligadas); R=$(sget cpus_resto)
-        ALLCPUS="$(expand "$M") $(expand "$S") $(expand "$R")"
+        # only CPUs that are online: the kernel refuses writes to the cpufreq files of the ones we switched off
+        ALLCPUS="$(expand "$M") $(expand "$R")"
     else
         tune_choose "$O_CORES" "$O_CPUS" "$O_SIBLING"
         for k in $O_KEEP; do

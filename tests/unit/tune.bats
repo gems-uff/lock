@@ -483,6 +483,23 @@ failing_step() {   # failing_step LABEL SETUP-COMMAND
     [ "$status" -eq 0 ]
 }
 
+@test "apply again does not touch the cpufreq files of the CPU it switched off (the kernel refuses them)" {
+    tune_setup phoenix
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    # the fake kernel now refuses writes to cpu11's cpufreq, as the real one does
+    run bash -c "echo powersave > '$R/sys/devices/system/cpu/cpu11/cpufreq/scaling_governor'"
+    [ "$status" -ne 0 ]
+    echo powersave > "$R/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor"
+    as alice tune apply
+    [ "$status" -eq 0 ]
+    [ "$(cat "$R/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor")" = performance ]
+    [ "$(cat "$R/sys/devices/system/cpu/cpu11/online")" = 0 ]
+    as alice tune restore
+    [ "$status" -eq 0 ]
+    [ "$(cat "$R/sys/devices/system/cpu/cpu11/cpufreq/scaling_governor")" = powersave ]
+}
+
 @test "apply with other options while a preparation is applied is refused" {
     tune_setup phoenix
     as alice tune apply

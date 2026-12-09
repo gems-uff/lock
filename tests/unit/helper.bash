@@ -83,6 +83,22 @@ fake_sys() {
         phoenix) echo "MemTotal: 32794960 kB" ;;
         griffin) echo "MemTotal: 131721552 kB" ;;
     esac > "$R/proc/meminfo"
+    fake_kernel_hooks
+}
+
+# the kernel refuses writes to the cpufreq files of a CPU that is offline (EBUSY); this hook, run by lock after each
+# write to a /sys file, imitates that when an "online" file changes
+fake_kernel_hooks() {
+    cat > "$R/stub/on_sys_write" <<'EOS'
+#!/bin/bash
+case "$1" in
+    */cpu[0-9]*/online)
+        d=${1%/online}/cpufreq
+        [ -d "$d" ] || exit 0
+        if [ "$(cat "$1")" = 0 ]; then chmod a-w "$d"/*; else chmod u+w "$d"/*; fi ;;
+esac
+EOS
+    chmod +x "$R/stub/on_sys_write"
 }
 
 # active systemd timers and services: fake_timers a.timer b.timer ...
